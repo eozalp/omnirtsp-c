@@ -11,8 +11,8 @@
 #define WM_DOCK_UPDATE   (WM_APP + 102)
 #define WM_DOCK_CLOSE    (WM_APP + 103)
 #define DOCK_TIMER_ID    1
-#define DOCK_HDR_H       34
-#define DOCK_GRIP_W      6
+#define DOCK_HDR_H       32
+#define DOCK_GRIP_S      6
 
 typedef struct {
     DesktopDock *dock;
@@ -20,30 +20,30 @@ typedef struct {
     HWND browser_hwnd;
     bool appbar_registered;
     bool dragging;
-    int drag_start_x;
-    int drag_start_w;
-    RECT last_content_rc;
+    int drag_start_pos;
+    int drag_start_sz;
     RECT btn_left;
     RECT btn_right;
+    RECT btn_top;
+    RECT btn_bottom;
     RECT btn_minus;
     RECT btn_plus;
     RECT btn_close;
 } WinDockState;
 
-static void find_sidebar_browser_cb_helper(HWND h, LPARAM lp) {
+static bool edge_is_horiz(int edge) { return edge == 2 || edge == 3; }
+
+static BOOL CALLBACK enum_browser_proc(HWND h, LPARAM lp) {
     HWND *out = (HWND *)lp;
-    if (*out) return;
-    if (!IsWindowVisible(h)) return;
+    if (*out) return FALSE;
+    if (!IsWindowVisible(h)) return TRUE;
     char title[256] = {0};
     GetWindowTextA(h, title, sizeof(title));
     if (strstr(title, "OmniView Sidebar") != NULL) {
         *out = h;
+        return FALSE;
     }
-}
-
-static BOOL CALLBACK enum_browser_proc(HWND h, LPARAM lp) {
-    find_sidebar_browser_cb_helper(h, lp);
-    return (*(HWND *)lp == NULL) ? TRUE : FALSE;
+    return TRUE;
 }
 
 static void launch_win_browser_sidebar(DesktopDock *dock, RECT content_rc) {
@@ -54,8 +54,8 @@ static void launch_win_browser_sidebar(DesktopDock *dock, RECT content_rc) {
 
     int w = content_rc.right - content_rc.left;
     int h = content_rc.bottom - content_rc.top;
-    if (w < 200) w = 380;
-    if (h < 200) h = 800;
+    if (w < 140) w = 380;
+    if (h < 140) h = 600;
 
     snprintf(args, sizeof(args),
              "--app=%s --user-data-dir=\"%s\" --window-position=%ld,%ld --window-size=%d,%d --disable-features=msEdgeSidebarV2",
@@ -73,7 +73,6 @@ static void launch_win_browser_sidebar(DesktopDock *dock, RECT content_rc) {
         HINSTANCE r = ShellExecuteA(NULL, "open", candidates[i], args, NULL, SW_SHOWNORMAL);
         if ((intptr_t)r > 32) return;
     }
-    /* Fallback: default system browser */
     ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
 }
 
@@ -84,7 +83,6 @@ static void win_dock_position_browser(WinDockState *st) {
         if (found && found != st->hwnd) {
             st->browser_hwnd = found;
             st->dock->browser_hwnd = (void *)found;
-            /* Strip window chrome so it sits seamlessly inside the AppBar */
             LONG style = GetWindowLongA(found, GWL_STYLE);
             style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
             style |= WS_POPUP;
@@ -96,15 +94,27 @@ static void win_dock_position_browser(WinDockState *st) {
     }
     if (!st->browser_hwnd || !IsWindow(st->browser_hwnd)) return;
 
+    /* If browser went monitor-fullscreen, do not force-shrink it back */
+    RECT br;
+    GetWindowRect(st->browser_hwnd, &br);
+    HMONITOR mon = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi; memset(&mi, 0, sizeof(mi)); mi.cbSize = sizeof(mi);
+    GetMonitorInfoA(mon, &mi);
+    if ((br.right - br.left) >= (mi.rcMonitor.right - mi.rcMonitor.left) - 4 &&
+        (br.bottom - br.top) >= (mi.rcMonitor.bottom - mi.rcMonitor.top) - 4) {
+        return;
+    }
+
     RECT wr;
     GetWindowRect(st->hwnd, &wr);
-    int left = wr.left + (st->dock->cfg.edge == 0 ? DOCK_GRIP_W : 0);
-    int right = wr.right - (st->dock->cfg.edge == 1 ? DOCK_GRIP_W : 0);
-    int top = wr.top + DOCK_HDR_H;
-    int bottom = wr.bottom;
+    int edge = st->dock->cfg.edge;
+    int left = wr.left + (edge == 0 ? DOCK_GRIP_S : 0);
+    int right = wr.right - (edge == 1 ? DOCK_GRIP_S : 0);
+    int top = wr.top + DOCK_HDR_H + (edge == 3 ? DOCK_GRIP_S : 0);
+    int bottom = wr.bottom - (edge == 2 ? DOCK_GRIP_S : 0);
     int w = right - left;
     int h = bottom - top;
-    if (w < 100 || h < 100) return;
+    if (w < 80 || h < 80) return;
 
     HWND insert_after = st->dock->cfg.always_on_top ? HWND_TOPMOST : HWND_TOP;
     SetWindowPos(st->browser_hwnd, insert_after, left, top, w, h,
@@ -117,7 +127,8 @@ static void win_dock_apply_layout(WinDockState *st) {
     cfg = st->dock->cfg;
     omni_mutex_unlock(&st->dock->lock);
 
-    if (cfg.width_px < 260) cfg.width_px = 260;
+    if (cfg.edge < 0 || cfg.edge > 3) cfg.edge = 0;
+    if (cfg.width_px < 140) cfg.width_px = 140;
     if (cfg.width_px > 800) cfg.width_px = 800;
 
     HMONITOR mon = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY);
@@ -128,10 +139,21 @@ static void win_dock_apply_layout(WinDockState *st) {
     RECT mon_rc = mi.rcMonitor;
 
     RECT target = mon_rc;
+    UINT uedge = ABE_RIGHT;
     if (cfg.edge == 1) { /* LEFT */
+        uedge = ABE_LEFT;
         target.left = mon_rc.left;
         target.right = mon_rc.left + cfg.width_px;
+    } else if (cfg.edge == 2) { /* TOP */
+        uedge = ABE_TOP;
+        target.top = mon_rc.top;
+        target.bottom = mon_rc.top + cfg.width_px;
+    } else if (cfg.edge == 3) { /* BOTTOM */
+        uedge = ABE_BOTTOM;
+        target.bottom = mon_rc.bottom;
+        target.top = mon_rc.bottom - cfg.width_px;
     } else { /* RIGHT */
+        uedge = ABE_RIGHT;
         target.right = mon_rc.right;
         target.left = mon_rc.right - cfg.width_px;
     }
@@ -146,11 +168,13 @@ static void win_dock_apply_layout(WinDockState *st) {
             SHAppBarMessage(ABM_NEW, &abd);
             st->appbar_registered = true;
         }
-        abd.uEdge = (cfg.edge == 1) ? ABE_LEFT : ABE_RIGHT;
+        abd.uEdge = uedge;
         abd.rc = target;
         SHAppBarMessage(ABM_QUERYPOS, &abd);
-        if (abd.uEdge == ABE_LEFT) abd.rc.right = abd.rc.left + cfg.width_px;
-        else abd.rc.left = abd.rc.right - cfg.width_px;
+        if (uedge == ABE_LEFT) abd.rc.right = abd.rc.left + cfg.width_px;
+        else if (uedge == ABE_RIGHT) abd.rc.left = abd.rc.right - cfg.width_px;
+        else if (uedge == ABE_TOP) abd.rc.bottom = abd.rc.top + cfg.width_px;
+        else abd.rc.top = abd.rc.bottom - cfg.width_px;
         SHAppBarMessage(ABM_SETPOS, &abd);
         target = abd.rc;
     } else if (st->appbar_registered) {
@@ -180,11 +204,14 @@ static void win_dock_save_cfg(WinDockState *st) {
     }
 }
 
-static bool point_in_grip(WinDockState *st, int x) {
+static bool point_in_grip(WinDockState *st, int x, int y) {
     RECT cr;
     GetClientRect(st->hwnd, &cr);
-    if (st->dock->cfg.edge == 0) return x >= 0 && x <= DOCK_GRIP_W + 2;
-    return x >= (cr.right - DOCK_GRIP_W - 2) && x <= cr.right;
+    int edge = st->dock->cfg.edge;
+    if (edge == 0) return x >= 0 && x <= DOCK_GRIP_S + 2;
+    if (edge == 1) return x >= (cr.right - DOCK_GRIP_S - 2) && x <= cr.right;
+    if (edge == 2) return y >= (cr.bottom - DOCK_GRIP_S - 2) && y <= cr.bottom;
+    return y >= 0 && y <= DOCK_GRIP_S + 2;
 }
 
 static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -207,9 +234,6 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             bool fs = (lp != 0);
             HWND z = (!fs && st->dock->cfg.always_on_top) ? HWND_TOPMOST : HWND_BOTTOM;
             SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            if (st->browser_hwnd && IsWindow(st->browser_hwnd)) {
-                SetWindowPos(st->browser_hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
         }
         return 0;
 
@@ -222,15 +246,13 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         return 0;
 
     case WM_TIMER:
-        if (wp == DOCK_TIMER_ID) {
-            win_dock_position_browser(st);
-        }
+        if (wp == DOCK_TIMER_ID) win_dock_position_browser(st);
         return 0;
 
     case WM_SETCURSOR: {
         POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
-        if (point_in_grip(st, pt.x)) {
-            SetCursor(LoadCursorA(NULL, IDC_SIZEWE));
+        if (point_in_grip(st, pt.x, pt.y)) {
+            SetCursor(LoadCursorA(NULL, edge_is_horiz(st->dock->cfg.edge) ? IDC_SIZENS : IDC_SIZEWE));
             return TRUE;
         }
         break;
@@ -240,11 +262,11 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         int x = (short)LOWORD(lp);
         int y = (short)HIWORD(lp);
         POINT pt = { x, y };
-        if (point_in_grip(st, x)) {
+        if (point_in_grip(st, x, y)) {
             st->dragging = true;
             POINT spt; GetCursorPos(&spt);
-            st->drag_start_x = spt.x;
-            st->drag_start_w = st->dock->cfg.width_px;
+            st->drag_start_pos = edge_is_horiz(st->dock->cfg.edge) ? spt.y : spt.x;
+            st->drag_start_sz = st->dock->cfg.width_px;
             SetCapture(hwnd);
             return 0;
         }
@@ -254,9 +276,19 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         if (PtInRect(&st->btn_right, pt)) {
             st->dock->cfg.edge = 0; win_dock_apply_layout(st); win_dock_save_cfg(st); return 0;
         }
+        if (PtInRect(&st->btn_top, pt)) {
+            st->dock->cfg.edge = 2;
+            if (st->dock->cfg.width_px > 340) st->dock->cfg.width_px = 230;
+            win_dock_apply_layout(st); win_dock_save_cfg(st); return 0;
+        }
+        if (PtInRect(&st->btn_bottom, pt)) {
+            st->dock->cfg.edge = 3;
+            if (st->dock->cfg.width_px > 340) st->dock->cfg.width_px = 230;
+            win_dock_apply_layout(st); win_dock_save_cfg(st); return 0;
+        }
         if (PtInRect(&st->btn_minus, pt)) {
             st->dock->cfg.width_px -= 40;
-            if (st->dock->cfg.width_px < 260) st->dock->cfg.width_px = 260;
+            if (st->dock->cfg.width_px < 140) st->dock->cfg.width_px = 140;
             win_dock_apply_layout(st); win_dock_save_cfg(st); return 0;
         }
         if (PtInRect(&st->btn_plus, pt)) {
@@ -276,12 +308,14 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     case WM_MOUSEMOVE:
         if (st->dragging) {
             POINT spt; GetCursorPos(&spt);
-            int dx = spt.x - st->drag_start_x;
-            int nw = (st->dock->cfg.edge == 0) ? (st->drag_start_w - dx) : (st->drag_start_w + dx);
-            if (nw < 260) nw = 260;
-            if (nw > 800) nw = 800;
-            if (nw != st->dock->cfg.width_px) {
-                st->dock->cfg.width_px = nw;
+            int edge = st->dock->cfg.edge;
+            int cur = edge_is_horiz(edge) ? spt.y : spt.x;
+            int delta = cur - st->drag_start_pos;
+            int nsz = (edge == 0 || edge == 3) ? (st->drag_start_sz - delta) : (st->drag_start_sz + delta);
+            if (nsz < 140) nsz = 140;
+            if (nsz > 800) nsz = 800;
+            if (nsz != st->dock->cfg.width_px) {
+                st->dock->cfg.width_px = nsz;
                 win_dock_apply_layout(st);
             }
             return 0;
@@ -301,44 +335,56 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT cr; GetClientRect(hwnd, &cr);
+        int edge = st->dock->cfg.edge;
 
         HBRUSH bg = CreateSolidBrush(RGB(11, 18, 32));
         FillRect(hdc, &cr, bg);
         DeleteObject(bg);
 
-        /* Inner resize grip strip */
+        /* Inner cyan drag-resize grip */
         RECT grip = cr;
-        if (st->dock->cfg.edge == 0) grip.right = DOCK_GRIP_W;
-        else grip.left = cr.right - DOCK_GRIP_W;
+        if (edge == 0) grip.right = DOCK_GRIP_S;
+        else if (edge == 1) grip.left = cr.right - DOCK_GRIP_S;
+        else if (edge == 2) grip.top = cr.bottom - DOCK_GRIP_S;
+        else grip.bottom = DOCK_GRIP_S;
         HBRUSH gbr = CreateSolidBrush(RGB(34, 211, 238));
         FillRect(hdc, &grip, gbr);
         DeleteObject(gbr);
 
         /* Header bar */
-        RECT hdr = { cr.left + (st->dock->cfg.edge == 0 ? DOCK_GRIP_W : 0), 0,
-                     cr.right - (st->dock->cfg.edge == 1 ? DOCK_GRIP_W : 0), DOCK_HDR_H };
+        int htop = (edge == 3) ? DOCK_GRIP_S : 0;
+        RECT hdr = {
+            cr.left + (edge == 0 ? DOCK_GRIP_S : 0), htop,
+            cr.right - (edge == 1 ? DOCK_GRIP_S : 0), htop + DOCK_HDR_H
+        };
         HBRUSH hbr = CreateSolidBrush(RGB(17, 26, 46));
         FillRect(hdc, &hdr, hbr);
         DeleteObject(hbr);
 
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(241, 245, 249));
-        RECT tr = { hdr.left + 10, 6, hdr.right - 145, DOCK_HDR_H - 4 };
-        DrawTextA(hdc, "OmniView Dock", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT tr = { hdr.left + 8, htop + 4, hdr.right - 186, htop + DOCK_HDR_H - 4 };
+        DrawTextA(hdc, "OmniView", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        int bx = hdr.right - 138;
-        int by = 5, bw = 24, bh = 24, gap = 3;
-        SetRect(&st->btn_left,  bx, by, bx + bw, by + bh); bx += bw + gap;
-        SetRect(&st->btn_right, bx, by, bx + bw, by + bh); bx += bw + gap;
-        SetRect(&st->btn_minus, bx, by, bx + bw, by + bh); bx += bw + gap;
-        SetRect(&st->btn_plus,  bx, by, bx + bw, by + bh); bx += bw + gap;
-        SetRect(&st->btn_close, bx, by, bx + bw, by + bh);
+        int bx = hdr.right - 182;
+        int by = htop + 4, bw = 23, bh = 24, gap = 3;
+        SetRect(&st->btn_left,   bx, by, bx + bw, by + bh); bx += bw + gap;
+        SetRect(&st->btn_right,  bx, by, bx + bw, by + bh); bx += bw + gap;
+        SetRect(&st->btn_top,    bx, by, bx + bw, by + bh); bx += bw + gap;
+        SetRect(&st->btn_bottom, bx, by, bx + bw, by + bh); bx += bw + gap;
+        SetRect(&st->btn_minus,  bx, by, bx + bw, by + bh); bx += bw + gap;
+        SetRect(&st->btn_plus,   bx, by, bx + bw, by + bh); bx += bw + gap;
+        SetRect(&st->btn_close,  bx, by, bx + bw, by + bh);
 
-        const RECT *btns[5] = { &st->btn_left, &st->btn_right, &st->btn_minus, &st->btn_plus, &st->btn_close };
-        const char *lbls[5] = { "L", "R", "-", "+", "X" };
-        for (int i = 0; i < 5; i++) {
-            bool active = (i == 0 && st->dock->cfg.edge == 1) || (i == 1 && st->dock->cfg.edge == 0);
-            HBRUSH b = CreateSolidBrush(i == 4 ? RGB(127, 29, 29) : (active ? RGB(14, 116, 144) : RGB(30, 41, 59)));
+        const RECT *btns[7] = {
+            &st->btn_left, &st->btn_right, &st->btn_top, &st->btn_bottom,
+            &st->btn_minus, &st->btn_plus, &st->btn_close
+        };
+        const char *lbls[7] = { "L", "R", "T", "B", "-", "+", "X" };
+        const int edge_map[4] = { 1, 0, 2, 3 };
+        for (int i = 0; i < 7; i++) {
+            bool active = (i < 4 && edge == edge_map[i]);
+            HBRUSH b = CreateSolidBrush(i == 6 ? RGB(127, 29, 29) : (active ? RGB(14, 116, 144) : RGB(30, 41, 59)));
             FillRect(hdc, btns[i], b);
             DeleteObject(b);
             RECT r2 = *btns[i];
@@ -444,9 +490,9 @@ bool desktop_dock_is_supported(void) {
 
 const char *desktop_dock_platform_note(void) {
 #if defined(_WIN32)
-    return "Windows AppBar active: reserves screen edge, pushes all other windows aside, and supports live drag-resize.";
+    return "Windows AppBar active: reserves Left/Right/Top/Bottom edge, pushes other apps aside, drag cyan bar to resize.";
 #elif defined(__linux__) && !defined(__ANDROID__)
-    return "Linux X11 Dock: reserves screen edge via EWMH _NET_WM_STRUT_PARTIAL + always-on-top (requires xprop/wmctrl).";
+    return "Linux X11 Dock: reserves Left/Right/Top/Bottom edge via _NET_WM_STRUT_PARTIAL + always-on-top (xprop/wmctrl).";
 #else
     return "Desktop AppBar docking is for Windows & Linux desktops. On Android, open /?mode=sidebar in Split-Screen or Pop-up View.";
 #endif
@@ -457,7 +503,8 @@ bool desktop_dock_start(DesktopDock *dock, const DesktopDockConfig *cfg) {
     if (cfg) {
         omni_mutex_lock(&dock->lock);
         dock->cfg = *cfg;
-        if (dock->cfg.width_px < 260) dock->cfg.width_px = 260;
+        if (dock->cfg.edge < 0 || dock->cfg.edge > 3) dock->cfg.edge = 0;
+        if (dock->cfg.width_px < 140) dock->cfg.width_px = 140;
         if (dock->cfg.width_px > 800) dock->cfg.width_px = 800;
         omni_mutex_unlock(&dock->lock);
     }
@@ -475,36 +522,42 @@ bool desktop_dock_start(DesktopDock *dock, const DesktopDockConfig *cfg) {
     pid_t pid = fork();
     if (pid == 0) {
         char cmd[2048];
-        int w = dock->cfg.width_px;
-        int is_left = (dock->cfg.edge == 1);
+        int sz = dock->cfg.width_px;
+        int e = dock->cfg.edge;
+        const char *geom = (e == 1) ? "0,0,0,$W,$SH" :
+                           (e == 2) ? "0,0,0,$SW,$W" :
+                           (e == 3) ? "0,0,$((SH-W)),$SW,$W" :
+                                      "0,$((SW-W)),0,$W,$SH";
+        const char *strut = (e == 1) ? "$W,0,0,0,0,$SH,0,0,0,0,0,0" :
+                            (e == 2) ? "0,0,$W,0,0,0,0,0,0,$SW,0,0" :
+                            (e == 3) ? "0,0,0,$W,0,0,0,0,0,0,0,$SW" :
+                                       "0,$W,0,0,0,0,0,$SH,0,0,0,0";
         snprintf(cmd, sizeof(cmd),
                  "URL='http://127.0.0.1:%d/?mode=sidebar'; "
                  "PROF='%s/sidebar_profile'; mkdir -p \"$PROF\"; "
                  "BIN=$(command -v chromium || command -v chromium-browser || command -v google-chrome || command -v microsoft-edge || true); "
                  "if [ -n \"$BIN\" ]; then "
-                 "  \"$BIN\" --app=\"$URL\" --user-data-dir=\"$PROF\" --window-size=%d,1080 & "
+                 "  \"$BIN\" --app=\"$URL\" --user-data-dir=\"$PROF\" --window-size=%d,600 & "
                  "  sleep 2; "
                  "  WID=$(wmctrl -l 2>/dev/null | grep -i 'OmniView Sidebar' | awk '{print $1}' | head -n1); "
                  "  if [ -n \"$WID\" ]; then "
                  "    SW=$(xrandr 2>/dev/null | awk '/\\*/{split($1,a,\"x\"); print a[1]; exit}'); "
                  "    SH=$(xrandr 2>/dev/null | awk '/\\*/{split($1,a,\"x\"); print a[2]; exit}'); "
                  "    SW=${SW:-1920}; SH=${SH:-1080}; "
-                 "    XPOS=%s; "
-                 "    wmctrl -i -r \"$WID\" -e \"0,$XPOS,0,%d,$SH\" 2>/dev/null; "
+                 "    wmctrl -i -r \"$WID\" -e \"%s\" 2>/dev/null; "
                  "    %s "
                  "    %s "
                  "  fi; wait; "
                  "fi",
                  dock->hub_port, dock->db ? dock->db->data_dir : ".",
-                 w, is_left ? "0" : "$((SW - W))", w,
+                 sz, geom,
                  dock->cfg.always_on_top ? "wmctrl -i -r \"$WID\" -b add,above,sticky 2>/dev/null;" : "",
                  dock->cfg.reserve_workarea
-                     ? (is_left ? "xprop -id \"$WID\" -f _NET_WM_STRUT_PARTIAL 32c -set _NET_WM_STRUT_PARTIAL \"$W,0,0,0,0,$SH,0,0,0,0,0,0\" 2>/dev/null;"
-                                : "xprop -id \"$WID\" -f _NET_WM_STRUT_PARTIAL 32c -set _NET_WM_STRUT_PARTIAL \"0,$W,0,0,0,0,0,$SH,0,0,0,0\" 2>/dev/null;")
+                     ? "xprop -id \"$WID\" -f _NET_WM_STRUT_PARTIAL 32c -set _NET_WM_STRUT_PARTIAL \"$STRUT\" 2>/dev/null;"
                      : "");
-        /* Replace $W placeholder cleanly via env */
-        char wenv[32]; snprintf(wenv, sizeof(wenv), "%d", w);
+        char wenv[32]; snprintf(wenv, sizeof(wenv), "%d", sz);
         setenv("W", wenv, 1);
+        setenv("STRUT", strut, 1);
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(1);
     } else if (pid > 0) {
@@ -522,7 +575,8 @@ void desktop_dock_update(DesktopDock *dock, const DesktopDockConfig *cfg) {
     if (!dock || !cfg) return;
     omni_mutex_lock(&dock->lock);
     dock->cfg = *cfg;
-    if (dock->cfg.width_px < 260) dock->cfg.width_px = 260;
+    if (dock->cfg.edge < 0 || dock->cfg.edge > 3) dock->cfg.edge = 0;
+    if (dock->cfg.width_px < 140) dock->cfg.width_px = 140;
     if (dock->cfg.width_px > 800) dock->cfg.width_px = 800;
     omni_mutex_unlock(&dock->lock);
 #ifdef _WIN32

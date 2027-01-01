@@ -813,7 +813,7 @@ bool db_set_node_config(OmniDatabase *db, const CameraNodeConfig *cfg) {
 
 void db_get_dock_config(OmniDatabase *db, DesktopDockConfig *out) {
     omni_mutex_lock(&db->lock);
-    if (db->dock.width_px < 260 || db->dock.width_px > 800) {
+    if (db->dock.width_px < 140 || db->dock.width_px > 800) {
         db->dock.width_px = 380;
         db->dock.always_on_top = true;
         db->dock.reserve_workarea = true;
@@ -825,7 +825,8 @@ void db_get_dock_config(OmniDatabase *db, DesktopDockConfig *out) {
 bool db_set_dock_config(OmniDatabase *db, const DesktopDockConfig *cfg) {
     omni_mutex_lock(&db->lock);
     db->dock = *cfg;
-    if (db->dock.width_px < 260) db->dock.width_px = 260;
+    if (db->dock.edge < 0 || db->dock.edge > 3) db->dock.edge = 0;
+    if (db->dock.width_px < 140) db->dock.width_px = 140;
     if (db->dock.width_px > 800) db->dock.width_px = 800;
 #ifdef OMNI_HAVE_SQLITE3
     if (db->sql) sql_save_kv(db->sql, "dock", &db->dock, (int)sizeof(db->dock));

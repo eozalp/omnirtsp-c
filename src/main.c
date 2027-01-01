@@ -133,8 +133,8 @@ static void print_usage(const char *prog) {
            "  --port <port>          Remote Hub HTTP/HTTPS port (default: 8088)\n"
            "  --node                 Also start Camera Node RTSP (8554) & Control (8555)\n"
            "  --sidebar              Launch Always-on-Top Desktop Dock Sidebar (reserves screen edge)\n"
-           "  --dock-edge left|right Screen edge for Desktop Sidebar (default: right)\n"
-           "  --dock-width <px>      Width in pixels for Desktop Sidebar (260-800, default: 380)\n"
+           "  --dock-edge l|r|t|b    Screen edge for Desktop Sidebar: left, right, top, bottom\n"
+           "  --dock-width <px>      Size in pixels for Desktop Sidebar (140-800, default: 380)\n"
            "  --tls-cert <pem>       Enable HTTPS/WSS with PEM certificate\n"
            "  --tls-key <pem>        TLS private key PEM\n"
            "  --reset-password <p>   Set Remote Hub admin password\n"
@@ -167,7 +167,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--sidebar") == 0) start_sidebar = true;
         else if (strcmp(argv[i], "--dock-edge") == 0 && i + 1 < argc) {
             const char *ev = argv[++i];
-            dock_edge_override = (omni_strcasecmp(ev, "left") == 0) ? 1 : 0;
+            if (omni_strcasecmp(ev, "left") == 0 || omni_strcasecmp(ev, "l") == 0) dock_edge_override = 1;
+            else if (omni_strcasecmp(ev, "top") == 0 || omni_strcasecmp(ev, "t") == 0) dock_edge_override = 2;
+            else if (omni_strcasecmp(ev, "bottom") == 0 || omni_strcasecmp(ev, "b") == 0) dock_edge_override = 3;
+            else dock_edge_override = 0;
         } else if (strcmp(argv[i], "--dock-width") == 0 && i + 1 < argc) {
             dock_width_override = atoi(argv[++i]);
         }
@@ -299,12 +302,13 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     db_get_dock_config(db, &dcfg);
     if (start_sidebar) dcfg.enabled = true;
     if (dock_edge_override >= 0) dcfg.edge = dock_edge_override;
-    if (dock_width_override >= 260 && dock_width_override <= 800) dcfg.width_px = dock_width_override;
+    if (dock_width_override >= 140 && dock_width_override <= 800) dcfg.width_px = dock_width_override;
     if (start_sidebar || dock_edge_override >= 0 || dock_width_override > 0) db_set_dock_config(db, &dcfg);
     if (dcfg.enabled && desktop_dock_is_supported()) {
         if (desktop_dock_start(dock, &dcfg)) {
+            const char *en[] = { "RIGHT", "LEFT", "TOP", "BOTTOM" };
             printf("[DOCK] Desktop Sidebar docked on %s edge (%dpx, reserve=%s, topmost=%s)\n",
-                   dcfg.edge == 1 ? "LEFT" : "RIGHT", dcfg.width_px,
+                   en[dcfg.edge & 3], dcfg.width_px,
                    dcfg.reserve_workarea ? "ON" : "OFF", dcfg.always_on_top ? "ON" : "OFF");
         }
     }

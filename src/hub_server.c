@@ -1130,7 +1130,8 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         json_get_int(body, "widthPx", &dc.width_px);
         json_get_bool(body, "alwaysOnTop", &dc.always_on_top);
         json_get_bool(body, "reserveWorkarea", &dc.reserve_workarea);
-        if (dc.width_px < 260) dc.width_px = 260;
+        if (dc.edge < 0 || dc.edge > 3) dc.edge = 0;
+        if (dc.width_px < 140) dc.width_px = 140;
         if (dc.width_px > 800) dc.width_px = 800;
         db_set_dock_config(srv->db, &dc);
         if (srv->dock) {

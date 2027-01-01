@@ -55,10 +55,18 @@ static const char *UI_PART1 =
 "input:focus,select:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(34,211,238,.14)}"
 "label.fl{display:block;font-size:11px;font-weight:700;color:var(--sec);text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px}"
 ".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}"
-".grid{display:grid;gap:12px;grid-template-columns:1fr}.grid.g2{grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr))}"
+".grid{display:grid;gap:10px;grid-template-columns:1fr}.grid.g2{grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr))}"
+".grid.gauto{grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}"
+".grid.grow{display:flex;flex-wrap:nowrap;overflow-x:auto;gap:8px;align-items:stretch}.grid.grow .cam-card{flex:1 0 220px;min-width:190px}"
+".sidebar-mode .cam-card{border-radius:10px}.sidebar-mode .cam-foot{padding:5px 8px;gap:4px}.sidebar-mode .hud-top{top:5px;left:5px;right:5px}"
 /* Camera Card */
 ".cam-card{background:var(--card);border:1px solid var(--bd);border-radius:16px;overflow:hidden}"
-".cam-stage{position:relative;width:100%;aspect-ratio:16/9;background:#03060C;overflow:hidden}"
+".cam-stage{position:relative;width:100%;aspect-ratio:16/9;background:#03060C;overflow:hidden;cursor:pointer}"
+".focus-stage{position:fixed;inset:0;z-index:85;background:#04070D;display:flex;flex-direction:column}"
+".focus-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:6px 10px;background:rgba(15,23,38,.96);border-bottom:1px solid var(--bd)}"
+".focus-vp{flex:1;position:relative;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center;touch-action:none;cursor:grab}"
+".focus-vp.grabbing{cursor:grabbing}.focus-vp video{width:100%;height:100%;object-fit:contain;transform-origin:center center;will-change:transform;pointer-events:none}"
+".focus-hint{position:absolute;bottom:8px;right:10px;background:rgba(6,11,20,.74);color:var(--sec);font-size:11px;padding:3px 8px;border-radius:999px;pointer-events:none}"
 ".cam-vid{width:100%;height:100%;object-fit:contain;display:block;transition:transform .2s}"
 ".cam-vid.crop{object-fit:cover}"
 ".hud-top{position:absolute;top:8px;left:8px;right:8px;display:flex;justify-content:space-between;gap:6px;pointer-events:none}"
@@ -107,7 +115,7 @@ static const char *UI_PART2 =
 /* LIVE MATRIX */
 "<section id='tab-live'>"
 "<div class='row' style='justify-content:space-between'>"
-"<div class='row' style='margin:0'><button class='btn sm pill on' id='g1-btn' onclick='setGrid(1)'>1x1</button><button class='btn sm pill' id='g2-btn' onclick='setGrid(2)'>2x2</button>"
+"<div class='row' style='margin:0'><button class='btn sm pill' id='ga-btn' onclick='setGrid(\"auto\")'>Auto</button><button class='btn sm pill' id='g1-btn' onclick='setGrid(\"1\")'>1-Col</button><button class='btn sm pill on' id='g2-btn' onclick='setGrid(\"2\")'>2-Col</button><button class='btn sm pill' id='gr-btn' onclick='setGrid(\"row\")'>Row</button>"
 "<button class='btn sm primary' onclick='openCamModal(null)' data-i18n='addCam'>+ Add Camera</button>"
 "<button class='btn sm pill' onclick='showTab(\"hub\")'>Desktop Dock</button></div>"
 "<span class='chip' id='cam-count'>0 cameras</span></div>"
@@ -212,10 +220,10 @@ static const char *UI_PART3 =
 "<div class='row'><label style='font-size:13px'><input type='checkbox' id='dk-en' style='min-height:auto;width:auto'/> Enable Desktop Dock</label>"
 "<label style='font-size:13px'><input type='checkbox' id='dk-res' checked style='min-height:auto;width:auto'/> Push Other Apps Aside</label>"
 "<label style='font-size:13px'><input type='checkbox' id='dk-top' checked style='min-height:auto;width:auto'/> Always on Top</label></div>"
-"<div class='row'><select id='dk-edge'><option value='0'>Right Edge of Screen</option><option value='1'>Left Edge of Screen</option></select>"
-"<label style='font-size:12px;color:var(--sec)'>Width: <b id='dk-wv'>380</b>px</label>"
-"<input id='dk-w' type='range' min='260' max='800' step='20' value='380' style='flex:1;min-height:auto' oninput='document.getElementById(\"dk-wv\").textContent=this.value'/>"
-"<button class='btn sm pill' onclick='setDockW(320)'>320px</button><button class='btn sm pill' onclick='setDockW(400)'>400px</button><button class='btn sm pill' onclick='setDockW(520)'>520px</button></div>"
+"<div class='row'><select id='dk-edge'><option value='0'>Right Edge (Vertical)</option><option value='1'>Left Edge (Vertical)</option><option value='2'>Top Edge (Horizontal)</option><option value='3'>Bottom Edge (Horizontal)</option></select>"
+"<label style='font-size:12px;color:var(--sec)'>Size: <b id='dk-wv'>380</b>px</label>"
+"<input id='dk-w' type='range' min='140' max='800' step='20' value='380' style='flex:1;min-height:auto' oninput='document.getElementById(\"dk-wv\").textContent=this.value'/>"
+"<button class='btn sm pill' onclick='setDockW(200)'>200px</button><button class='btn sm pill' onclick='setDockW(340)'>340px</button><button class='btn sm pill' onclick='setDockW(440)'>440px</button></div>"
 "<div class='row'><button class='btn primary' onclick='saveDockCfg()'>Apply Desktop Dock</button>"
 "<button class='btn' onclick='window.open(\"/?mode=sidebar\",\"_blank\",\"width=380,height=900\")'>Open Compact Sidebar View</button></div>"
 "</div></section>"
@@ -237,6 +245,29 @@ static const char *UI_PART3 =
 "<div class='row'><label style='font-size:12px;color:var(--sec)'>Rotation: <b id='cm-rot-v'>0</b>&deg;</label><input id='cm-rot' type='range' min='0' max='360' value='0' style='flex:1;min-height:auto' oninput='document.getElementById(\"cm-rot-v\").textContent=this.value'/></div>"
 "<div class='row'><button class='btn primary' style='width:100%' onclick='saveCamModal()'>Save Camera</button></div>"
 "</div></div>"
+/* FULL-APPBAR / FULLSCREEN FOCUS STAGE WITH DIGITAL ZOOM & PAN */
+"<div id='focus-stage' class='focus-stage hidden'>"
+"<div class='focus-bar'>"
+"<div class='row' style='margin:0'><button class='btn sm primary' onclick='exitFocus()'>&larr; All</button><b id='fc-name' style='font-size:13px'></b><span id='fc-hud' class='chip'></span></div>"
+"<div class='row' style='margin:0'>"
+"<button class='btn sm' onclick='stepZoom(-0.5)'>Z-</button><span id='fc-zv' class='chip cyan'>1.0x</span><button class='btn sm' onclick='stepZoom(0.5)'>Z+</button><button class='btn sm' onclick='resetZoom()'>1x</button>"
+"<button class='btn sm pill' onclick='toggleFocusScreen()'>Screen</button>"
+"<button class='btn sm pill' id='fc-ptz-btn' onclick='toggleFocusPtz()'>PTZ</button>"
+"<button class='btn sm' id='fc-rec-btn' onclick='toggleFocusRec()'>Rec</button>"
+"<button class='btn sm' onclick='snapFocus()'>Snap</button>"
+"</div></div>"
+"<div id='fc-vp' class='focus-vp'><video id='fc-vid' autoplay muted playsinline></video><div class='focus-hint'>Wheel: Zoom &bull; Drag: Pan &bull; Esc: All Cameras</div></div>"
+"<div id='fc-ptz' class='ptz-dock hidden'>"
+"<div class='ptz-row'><div class='ptz-pad'>"
+"<div></div><button class='btn' onpointerdown='fcPtz(0,0.45,0)' onpointerup='fcPtzStop()' onpointerleave='fcPtzStop()'>&#9650;</button><div></div>"
+"<button class='btn' onpointerdown='fcPtz(-0.45,0,0)' onpointerup='fcPtzStop()' onpointerleave='fcPtzStop()'>&#9664;</button>"
+"<button class='btn danger' onclick='fcPtzStop()'>STOP</button>"
+"<button class='btn' onpointerdown='fcPtz(0.45,0,0)' onpointerup='fcPtzStop()' onpointerleave='fcPtzStop()'>&#9654;</button>"
+"<button class='btn' onpointerdown='fcPtz(0,0,-0.4)' onpointerup='fcPtzStop()' onpointerleave='fcPtzStop()'>Z-</button>"
+"<button class='btn' onpointerdown='fcPtz(0,-0.45,0)' onpointerup='fcPtzStop()' onpointerleave='fcPtzStop()'>&#9660;</button>"
+"<button class='btn' onpointerdown='fcPtz(0,0,0.4)' onpointerup='fcPtzStop()' onpointerleave='fcPtzStop()'>Z+</button>"
+"</div><div class='row' style='margin:0'><button class='btn sm green' onclick='fcPtzHome()'>Home</button><button class='btn sm' onclick='toggleFocusPtz()'>Hide PTZ</button></div></div></div>"
+"</div>"
 "<div id='global-toast' class='toast-box'></div>";
 
 static const char *UI_PART4 =
@@ -281,7 +312,9 @@ static const char *UI_PART4 =
 "finally{btn.disabled=false;btn.textContent='Unlock Control Console';}}"
 "function showTab(id){curTab=id;renderNav();TABS.forEach(t=>document.getElementById('tab-'+t.id).classList.toggle('hidden',t.id!==id));"
 "if(id==='clips')loadClips();if(id==='alerts')loadAlerts();if(id==='schedules')loadSchedules();if(id==='storage')loadStorage();if(id==='node')loadNode();if(id==='hub')loadHubCfg();}"
-"function setGrid(n){localStorage.setItem('omni_grid',String(n));document.getElementById('cam-grid').className='grid '+(n===1?'g1':'g2');document.getElementById('g1-btn').classList.toggle('on',n===1);document.getElementById('g2-btn').classList.toggle('on',n===2);}"
+"function setGrid(m){const k=String(m==='1'||m===1?'1':(m==='2'||m===2?'2':(m==='row'?'row':'auto')));localStorage.setItem('omni_grid',k);"
+"document.getElementById('cam-grid').className='grid '+(k==='1'?'g1':(k==='2'?'g2':(k==='row'?'grow':'gauto')));"
+"[['ga-btn','auto'],['g1-btn','1'],['g2-btn','2'],['gr-btn','row']].forEach(([id,v])=>{const e=document.getElementById(id);if(e)e.classList.toggle('on',k===v);});}"
 "function closeModal(id){document.getElementById(id).classList.add('hidden');}"
 "function openCamModal(id){"
 "const c=id?camsCache.find(x=>x.id===id):null;"
@@ -323,15 +356,16 @@ static const char *UI_PART4 =
 "const ids=camsCache.map(c=>c.id+':'+(c.rotationDegrees||0)+':'+c.isRecording+':'+c.name).join('|');"
 "if(ids!==renderedIds){renderedIds=ids;"
 "if(!camsCache.length){document.getElementById('cam-grid').innerHTML=`<div class='card' style='text-align:center;padding:34px 18px'><h3 style='margin-bottom:8px'>No Cameras Added Yet</h3><p class='sub-txt'>Scan your local intranet to find IP/ONVIF cameras automatically, or add an RTSP link manually.</p><div class='row' style='justify-content:center'><button class='btn primary' onclick='showTab(\"discovery\");runDiscovery();'>Scan My Network</button><button class='btn' onclick='openCamModal(null)'>+ Add Camera Manually</button></div></div>`;return;}"
-"document.getElementById('cam-grid').innerHTML=camsCache.map(c=>`<div class='cam-card'><div class='cam-stage'>"
+"document.getElementById('cam-grid').innerHTML=camsCache.map(c=>`<div class='cam-card'><div class='cam-stage' onclick='openFocus(\"${esc(c.id)}\")' title='Click to fill view &amp; zoom'>"
 "<video id='vid-${esc(c.id)}' class='cam-vid' autoplay muted playsinline style='transform:rotate(${Number(c.rotationDegrees)||0}deg)'></video>"
 "<div class='hud-top'><span id='hs-${esc(c.id)}' class='hud-pill ${c.isLive?'live':''}'>${c.isLive?'LIVE':'OFFLINE'}</span>"
 "<span id='ht-${esc(c.id)}' class='hud-pill'>${esc(c.codec)} ${esc(c.resolution)} ${Number(c.fps)||0}fps ${Number(c.bitrateKbps)||0}kbps</span></div></div>"
 "<div class='cam-foot'><div class='row' style='justify-content:space-between;margin:0'><b>${esc(c.name)}</b>${c.isRecording?\"<span class='chip red'>REC</span>\":''}</div>"
 "<div class='row' style='margin:0'>"
+"<button class='btn sm primary' onclick='openFocus(\"${esc(c.id)}\")'>Focus</button>"
 "<button class='btn sm ${c.isRecording?'danger':'green'}' onclick='api(\"/api/cameras/${esc(c.id)}/record/${c.isRecording?'stop':'start'}\",\"POST\").then(()=>{renderedIds=\"\";loadCameras();toast(\"Recording updated\");})'>${c.isRecording?'Stop Rec':'Rec'}</button>"
 "<button class='btn sm pill ${openPtzSet[c.id]?'on':''}' onclick='togglePtz(\"${esc(c.id)}\")'>PTZ</button>"
-"<button class='btn sm' onclick='openCamModal(\"${esc(c.id)}\")'>Settings</button>"
+"<button class='btn sm' onclick='openCamModal(\"${esc(c.id)}\")'>Set</button>"
 "<button class='btn sm' onclick='api(\"/api/cameras/${esc(c.id)}/snapshot\",\"POST\").then(r=>toast(r.ok?\"Snapshot saved\":(r.error||\"No frame\")))'>Snap</button>"
 "<button class='btn sm danger' onclick='if(confirm(\"Delete camera?\"))api(\"/api/cameras/${esc(c.id)}\",\"DELETE\").then(()=>{renderedIds=\"\";loadCameras();})'>Del</button>"
 "</div></div>"
@@ -431,13 +465,55 @@ static const char *UI_PART4 =
 "async function safeShutdown(){if(confirm('Flush active fMP4 writers and shut down OmniView?'))await api('/api/shutdown','POST');}"
 "async function loadHealth(){const h=await api('/api/status');if(h.locale&&h.locale!==lang){lang=h.locale;renderNav();}"
 "document.getElementById('health-chips').innerHTML=`<span class='chip cyan'><b>${esc(h.deviceName)}</b></span><span class='chip ok'>${esc(h.dbEngine)}</span><span class='chip'>Disk <b>${Number(h.freeStorageMb)}MB</b></span><span class='chip'>RAM <b>${Number(h.ramUsedPercent)}%</b></span><span class='chip ${h.activeRecordings?'red':''}'>Rec <b>${Number(h.activeRecordings)}</b></span><span class='chip'>${Number(h.batteryTempC).toFixed(1)}&deg;C</span>`;}"
-"function applySidebarMode(){if(!isSidebar)return;document.title='OmniView Sidebar';"
+"function applySidebarMode(){if(!isSidebar)return;document.title='OmniView Sidebar';document.body.classList.add('sidebar-mode');"
 "document.getElementById('rail-nav').style.display='none';document.getElementById('bot-nav').style.display='none';"
-"const tb=document.querySelector('.topbar');if(tb)tb.innerHTML=`<span class='chip ok'><b>Live Dock</b></span><div class='chips'><button class='btn sm' onclick='openCamModal(null)'>+Cam</button><button class='btn sm primary' onclick='window.open(\"/\",\"_blank\")'>Full UI</button></div>`;"
-"const pg=document.querySelector('.page');if(pg){pg.style.padding='8px';pg.style.paddingBottom='14px';}"
-"setGrid(1);}"
-"async function boot(){try{renderNav();applySidebarMode();if(!isSidebar){const g=+localStorage.getItem('omni_grid');if(g===1||g===2)setGrid(g);}await loadHealth();await loadCameras();document.getElementById('app-shell').classList.remove('hidden');if(!pollOn){pollOn=true;setInterval(()=>loadHealth().catch(()=>{}),5000);setInterval(()=>loadCameras().catch(()=>{}),3000);}}catch(e){}}"
+"const tb=document.querySelector('.topbar');if(tb)tb.innerHTML=`<div class='chips'><button class='btn sm pill' onclick='setGrid(\"auto\")'>Auto</button><button class='btn sm pill' onclick='setGrid(\"1\")'>1-Col</button><button class='btn sm pill' onclick='setGrid(\"2\")'>2-Col</button><button class='btn sm pill' onclick='setGrid(\"row\")'>Row</button></div><div class='chips'><button class='btn sm' onclick='openCamModal(null)'>+Cam</button><button class='btn sm primary' onclick='window.open(\"/\",\"_blank\")'>Full UI</button></div>`;"
+"const pg=document.querySelector('.page');if(pg){pg.style.padding='6px';pg.style.paddingBottom='10px';}"
+"const saved=localStorage.getItem('omni_grid')||'auto';setGrid(saved);}"
+"async function boot(){try{renderNav();applySidebarMode();if(!isSidebar){const g=localStorage.getItem('omni_grid')||'2';setGrid(g);}await loadHealth();await loadCameras();document.getElementById('app-shell').classList.remove('hidden');if(!pollOn){pollOn=true;setInterval(()=>loadHealth().catch(()=>{}),5000);setInterval(()=>{loadCameras().catch(()=>{});updateFocusHud();},3000);}}catch(e){}}"
 "boot();"
+"</script>";
+
+static const char *UI_PART5 =
+"<script>"
+"let fcId=null,fcWs=null,fcZ=1,fcX=0,fcY=0,fcDrag=false,fcDx=0,fcDy=0;"
+"function applyFocusXf(){const v=document.getElementById('fc-vid'),c=camsCache.find(x=>x.id===fcId);if(!v)return;"
+"const rot=c?(Number(c.rotationDegrees)||0):0;"
+"v.style.transform=`translate(${fcX}px,${fcY}px) scale(${fcZ}) rotate(${rot}deg)`;"
+"const zv=document.getElementById('fc-zv');if(zv)zv.textContent=fcZ.toFixed(1)+'x';}"
+"function resetZoom(){fcZ=1;fcX=0;fcY=0;applyFocusXf();}"
+"function stepZoom(d){fcZ=Math.max(1,Math.min(5,+(fcZ+d).toFixed(2)));if(fcZ<=1.01){fcZ=1;fcX=0;fcY=0;}applyFocusXf();}"
+"function attachFocusMse(camId,prof){if(fcWs){try{fcWs.close();}catch(e){}fcWs=null;}"
+"const vid=document.getElementById('fc-vid');if(!vid||!window.MediaSource)return;"
+"const ms=new MediaSource();vid.src=URL.createObjectURL(ms);"
+"ms.addEventListener('sourceopen',()=>{const mime='video/mp4; codecs=\"'+(prof||'avc1.42c01f')+'\"';if(!MediaSource.isTypeSupported(mime))return;"
+"const sb=ms.addSourceBuffer(mime);const q=[];"
+"const pump=()=>{if(sb.updating||ms.readyState!=='open')return;try{if(sb.buffered.length&&sb.buffered.end(0)-sb.buffered.start(0)>16){sb.remove(sb.buffered.start(0),sb.buffered.end(0)-8);return;}if(q.length)sb.appendBuffer(q.shift());if(vid.buffered.length&&vid.currentTime<vid.buffered.end(0)-3)vid.currentTime=vid.buffered.end(0)-0.3;}catch(e){}};"
+"sb.addEventListener('updateend',pump);"
+"const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+withSid('/ws/cameras/'+encodeURIComponent(camId)));"
+"ws.binaryType='arraybuffer';fcWs=ws;ws.onmessage=ev=>{if(q.length<20)q.push(new Uint8Array(ev.data));pump();};});}"
+"function updateFocusHud(){if(!fcId)return;const c=camsCache.find(x=>x.id===fcId);if(!c)return;"
+"document.getElementById('fc-name').textContent=c.name;"
+"const h=document.getElementById('fc-hud');h.textContent=(c.isLive?'LIVE':'OFFLINE')+' '+c.fps+'fps';h.className='chip '+(c.isLive?'ok':'');"
+"const rb=document.getElementById('fc-rec-btn');rb.textContent=c.isRecording?'Stop Rec':'Rec';rb.className='btn sm '+(c.isRecording?'danger':'green');}"
+"function openFocus(id){const c=camsCache.find(x=>x.id===id);if(!c)return;fcId=id;resetZoom();"
+"document.getElementById('fc-ptz').classList.add('hidden');document.getElementById('focus-stage').classList.remove('hidden');"
+"updateFocusHud();attachFocusMse(c.id,c.codecProfile);}"
+"function exitFocus(){if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});"
+"if(fcWs){try{fcWs.close();}catch(e){}fcWs=null;}fcId=null;document.getElementById('focus-stage').classList.add('hidden');}"
+"function toggleFocusScreen(){const el=document.getElementById('focus-stage');if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});else if(el.requestFullscreen)el.requestFullscreen().catch(()=>{});}"
+"function toggleFocusPtz(){document.getElementById('fc-ptz').classList.toggle('hidden');}"
+"async function toggleFocusRec(){if(!fcId)return;const c=camsCache.find(x=>x.id===fcId);if(!c)return;"
+"await api('/api/cameras/'+encodeURIComponent(fcId)+'/record/'+(c.isRecording?'stop':'start'),'POST');renderedIds='';await loadCameras();updateFocusHud();}"
+"async function snapFocus(){if(!fcId)return;const r=await api('/api/cameras/'+encodeURIComponent(fcId)+'/snapshot','POST');toast(r.ok?'Snapshot saved':(r.error||'No frame'));}"
+"function fcPtz(p,t,z){if(fcId)sendPtz(fcId,'move',p,t,z);}function fcPtzStop(){if(fcId)sendPtz(fcId,'stop',0,0,0);}function fcPtzHome(){if(fcId)sendPtz(fcId,'home',0,0,0);}"
+"(function(){const vp=document.getElementById('fc-vp');if(!vp)return;"
+"vp.addEventListener('wheel',e=>{e.preventDefault();stepZoom(e.deltaY<0?0.35:-0.35);},{passive:false});"
+"vp.addEventListener('dblclick',()=>{if(fcZ>1.1)resetZoom();else{fcZ=2.5;applyFocusXf();}});"
+"vp.addEventListener('pointerdown',e=>{if(fcZ<=1)return;fcDrag=true;fcDx=e.clientX-fcX;fcDy=e.clientY-fcY;vp.classList.add('grabbing');vp.setPointerCapture(e.pointerId);});"
+"vp.addEventListener('pointermove',e=>{if(!fcDrag)return;fcX=e.clientX-fcDx;fcY=e.clientY-fcDy;applyFocusXf();});"
+"const up=()=>{fcDrag=false;vp.classList.remove('grabbing');};vp.addEventListener('pointerup',up);vp.addEventListener('pointercancel',up);"
+"document.addEventListener('keydown',e=>{if(e.key==='Escape'&&fcId&&!document.fullscreenElement)exitFocus();});})();"
 "</script></body></html>";
 
 static char *g_combined_html = NULL;
@@ -445,13 +521,14 @@ static char *g_combined_html = NULL;
 const char *hub_ui_get_html(void) {
     if (!g_combined_html) {
         size_t l1 = strlen(UI_PART1), l2 = strlen(UI_PART2),
-               l3 = strlen(UI_PART3), l4 = strlen(UI_PART4);
-        g_combined_html = (char *)malloc(l1 + l2 + l3 + l4 + 1);
+               l3 = strlen(UI_PART3), l4 = strlen(UI_PART4), l5 = strlen(UI_PART5);
+        g_combined_html = (char *)malloc(l1 + l2 + l3 + l4 + l5 + 1);
         if (g_combined_html) {
             memcpy(g_combined_html, UI_PART1, l1);
             memcpy(g_combined_html + l1, UI_PART2, l2);
             memcpy(g_combined_html + l1 + l2, UI_PART3, l3);
-            memcpy(g_combined_html + l1 + l2 + l3, UI_PART4, l4 + 1);
+            memcpy(g_combined_html + l1 + l2 + l3, UI_PART4, l4);
+            memcpy(g_combined_html + l1 + l2 + l3 + l4, UI_PART5, l5 + 1);
         }
     }
     return g_combined_html ? g_combined_html : "";
