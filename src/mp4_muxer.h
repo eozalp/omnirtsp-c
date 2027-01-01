@@ -7,7 +7,7 @@
 #include <stdio.h>
 
 typedef struct {
-    uint8_t *data;
+    size_t arena_offset;
     uint32_t size;
     uint32_t duration_ts;
     bool is_keyframe;
@@ -28,10 +28,18 @@ typedef struct {
     uint8_t pps[256];
     size_t pps_len;
     bool init_written;
+    bool got_first_keyframe;
+    int64_t opened_at_ms;
 
     uint32_t seq_number;
     uint64_t base_decode_time;
     uint64_t total_duration_ts;
+    uint32_t last_good_dur_ts;
+
+    /* Zero-malloc-per-frame contiguous sample arena (reused across all fragments!) */
+    uint8_t *sample_arena;
+    size_t arena_used;
+    size_t arena_cap;
 
     Fmp4PendingSample *pending;
     size_t pending_count;

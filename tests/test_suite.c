@@ -284,6 +284,37 @@ static void test_timeline_schedule_thermal_and_hub(void) {
                 "Zero-alloc fmp4_build_media_segment_into reuses buffer + exact layout");
     free(reuse_buf);
 
+    /* 8. Direct-arena crash-proof fMP4 recorder skips leading P-frames until IDR + handles multi-slice */
+    OmniMp4Muxer rmux;
+    bool ropen = mp4_muxer_open(&rmux, "./test_arena_rec.mp4", 1280, 720);
+    if (ropen) {
+        const uint8_t sps_r[4] = { 0x67, 0x42, 0xC0, 0x1F };
+        const uint8_t pps_r[4] = { 0x68, 0xCE, 0x3C, 0x80 };
+        mp4_muxer_set_sps_pps(&rmux, sps_r, 4, pps_r, 4);
+        mp4_muxer_write_nalu(&rmux, fake_nal2, sizeof(fake_nal2), 1000); /* orphan P-frame: skipped */
+        bool skipped_p = (rmux.pending_count == 0);
+        mp4_muxer_write_nalu(&rmux, fake_nal1, sizeof(fake_nal1), 1033); /* IDR keyframe */
+        mp4_muxer_write_nalu(&rmux, fake_nal2, sizeof(fake_nal2), 1033); /* 2nd slice same ts -> 1 tick */
+        mp4_muxer_write_nalu(&rmux, fake_nal2, sizeof(fake_nal2), 1066); /* next frame */
+        bool cnt_ok = (rmux.pending_count == 3 && rmux.pending[1].duration_ts == 1);
+        mp4_muxer_close(&rmux);
+        int64_t rsz = omni_file_size("./test_arena_rec.mp4");
+        omni_file_delete("./test_arena_rec.mp4");
+        ASSERT_TRUE(skipped_p && cnt_ok && rsz > 300,
+                    "Direct-arena fMP4 muxer skips leading P-frame + multi-slice + writes valid file");
+    } else {
+        ASSERT_TRUE(false, "Direct-arena fMP4 muxer open");
+    }
+
+    /* 9. Embedded Console ring-buffer logger */
+    omni_log_clear();
+    omni_log("TEST", "Hello console %d", 42);
+    char lbuf[4][OMNI_LOG_LINE_MAX];
+    int ln = omni_log_get_lines(lbuf, 4);
+    ASSERT_TRUE(ln == 1 && strstr(lbuf[0], "[TEST] Hello console 42") != NULL,
+                "Embedded console ring-buffer logger");
+    omni_log_clear();
+
     char exe_p[512] = {0};
     omni_get_executable_path(exe_p, sizeof(exe_p));
     ASSERT_TRUE(exe_p[0] != '\0',

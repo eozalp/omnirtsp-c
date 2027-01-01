@@ -10,6 +10,7 @@ typedef void (*clip_finalized_cb)(const RecordedClipEntity *clip, void *ud);
 
 typedef struct {
     bool active;
+    omni_mutex_t lock; /* Per-camera muxer lock: disk flush NEVER blocks other cameras! */
     char camera_id[64];
     char camera_name[128];
     char clip_id[64];

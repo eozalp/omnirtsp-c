@@ -254,70 +254,65 @@ uint8_t *fmp4_build_init_segment_hevc(uint32_t width, uint32_t height,
     return fmp4_build_init_internal(width, height, true, vps, vps_len, sps, sps_len, pps, pps_len, out_len);
 }
 
-static uint8_t *fmp4_build_fragment_multi(uint32_t seq_num, uint64_t base_decode_time,
-                                          const Fmp4PendingSample *samples, size_t count,
-                                          size_t *out_len) {
-    /* Exact upfront allocation: 1 single malloc, ZERO reallocs per frame! */
-    size_t est = 144 + count * 16;
-    for (size_t i = 0; i < count; i++) est += samples[i].size;
-    ByteBuf b;
-    bb_init(&b, est);
+/* Direct-to-FILE zero-copy fragment writer: writes moof header + mdat straight from sample_arena
+ * -> 0 per-frame malloc/free and 0 extra multi-MB fragment copy during 24/7 recording! */
+static bool fmp4_write_fragment_direct(FILE *fp, uint32_t seq_num, uint64_t base_decode_time,
+                                       const Fmp4PendingSample *samples, size_t count,
+                                       const uint8_t *arena) {
+    if (!fp || count == 0) return false;
+    size_t trun_size = 20 + count * 12;
+    size_t traf_size = 8 + 16 + 20 + trun_size;
+    size_t moof_size = 8 + 16 + traf_size;
+    uint32_t data_off = (uint32_t)(moof_size + 8);
+    uint64_t mdat_payload = 0;
+    for (size_t i = 0; i < count; i++) mdat_payload += (uint64_t)samples[i].size + 4;
 
-    size_t moof = bb_box_begin(&b, "moof");
+    ByteBuf hdr;
+    bb_init(&hdr, moof_size + 16);
+    size_t moof = bb_box_begin(&hdr, "moof");
+    size_t mfhd = bb_box_begin(&hdr, "mfhd");
+    bb_u32(&hdr, 0);
+    bb_u32(&hdr, seq_num);
+    bb_box_end(&hdr, mfhd);
 
-    size_t mfhd = bb_box_begin(&b, "mfhd");
-    bb_u32(&b, 0);
-    bb_u32(&b, seq_num);
-    bb_box_end(&b, mfhd);
+    size_t traf = bb_box_begin(&hdr, "traf");
+    size_t tfhd = bb_box_begin(&hdr, "tfhd");
+    bb_u32(&hdr, 0x020000); /* default-base-is-moof */
+    bb_u32(&hdr, 1);        /* track_id */
+    bb_box_end(&hdr, tfhd);
 
-    size_t traf = bb_box_begin(&b, "traf");
+    size_t tfdt = bb_box_begin(&hdr, "tfdt");
+    bb_u32(&hdr, 0x01000000); /* version 1 (64-bit baseMediaDecodeTime) */
+    bb_u64(&hdr, base_decode_time);
+    bb_box_end(&hdr, tfdt);
 
-    size_t tfhd = bb_box_begin(&b, "tfhd");
-    bb_u32(&b, 0x020000); /* default-base-is-moof */
-    bb_u32(&b, 1);        /* track_id */
-    bb_box_end(&b, tfhd);
-
-    size_t tfdt = bb_box_begin(&b, "tfdt");
-    bb_u32(&b, 0x01000000); /* version 1 (64-bit baseMediaDecodeTime) */
-    bb_u64(&b, base_decode_time);
-    bb_box_end(&b, tfdt);
-
-    size_t trun = bb_box_begin(&b, "trun");
-    /* flags: data-offset-present (0x1) | sample-duration (0x100) | sample-size (0x200) | sample-flags (0x400) */
-    bb_u32(&b, 0x000701);
-    bb_u32(&b, (uint32_t)count);
-    size_t data_offset_pos = b.len;
-    bb_u32(&b, 0); /* patched below */
+    size_t trun = bb_box_begin(&hdr, "trun");
+    bb_u32(&hdr, 0x000701);
+    bb_u32(&hdr, (uint32_t)count);
+    bb_u32(&hdr, data_off);
     for (size_t i = 0; i < count; i++) {
-        bb_u32(&b, samples[i].duration_ts);
-        bb_u32(&b, samples[i].size + 4);
-        /* keyframe: 0x02000000 (depends_on=2), non-key: 0x01010000 (depends_on=1, non_sync=1) */
-        bb_u32(&b, samples[i].is_keyframe ? 0x02000000U : 0x01010000U);
+        bb_u32(&hdr, samples[i].duration_ts);
+        bb_u32(&hdr, samples[i].size + 4);
+        bb_u32(&hdr, samples[i].is_keyframe ? 0x02000000U : 0x01010000U);
     }
-    bb_box_end(&b, trun);
-    bb_box_end(&b, traf);
-    bb_box_end(&b, moof);
+    bb_box_end(&hdr, trun);
+    bb_box_end(&hdr, traf);
+    bb_box_end(&hdr, moof);
 
-    /* Patch trun data_offset = moof_size + 8 (mdat header) */
-    if (!b.oom && data_offset_pos + 4 <= b.len) {
-        uint32_t data_off = (uint32_t)(b.len - moof + 8);
-        b.data[data_offset_pos]     = (uint8_t)(data_off >> 24);
-        b.data[data_offset_pos + 1] = (uint8_t)(data_off >> 16);
-        b.data[data_offset_pos + 2] = (uint8_t)(data_off >> 8);
-        b.data[data_offset_pos + 3] = (uint8_t)(data_off);
+    /* mdat box header (8 bytes) */
+    bb_u32(&hdr, (uint32_t)(8 + mdat_payload));
+    bb_bytes(&hdr, "mdat", 4);
+
+    bool ok = !hdr.oom && fwrite(hdr.data, 1, hdr.len, fp) == hdr.len;
+    free(hdr.data);
+    if (!ok) return false;
+
+    /* Stream sample payload straight from contiguous arena (already prefixed with 4-byte length!) */
+    if (mdat_payload > 0 && fwrite(arena, 1, (size_t)mdat_payload, fp) != (size_t)mdat_payload) {
+        return false;
     }
-
-    /* mdat */
-    size_t mdat = bb_box_begin(&b, "mdat");
-    for (size_t i = 0; i < count; i++) {
-        bb_u32(&b, samples[i].size);
-        bb_bytes(&b, samples[i].data, samples[i].size);
-    }
-    bb_box_end(&b, mdat);
-
-    if (b.oom) { free(b.data); *out_len = 0; return NULL; }
-    *out_len = b.len;
-    return b.data;
+    fflush(fp);
+    return true;
 }
 
 static inline void put_be32(uint8_t *p, uint32_t v) {
@@ -407,12 +402,21 @@ bool mp4_muxer_open(OmniMp4Muxer *m, const char *path, uint32_t width, uint32_t 
     m->timescale = 90000;
     m->seq_number = 1;
     m->last_pts_ms = -1;
+    m->opened_at_ms = omni_monotonic_ms();
     m->fp = fopen(path, "wb");
     if (!m->fp) return false;
     setvbuf(m->fp, NULL, _IOFBF, 65536);
-    m->pending_cap = 64;
+    m->pending_cap = 96;
     m->pending = (Fmp4PendingSample *)calloc(m->pending_cap, sizeof(Fmp4PendingSample));
-    return m->pending != NULL;
+    m->arena_cap = 262144; /* 256 KB reusable contiguous sample arena -> 0 malloc/free per recorded frame */
+    m->sample_arena = (uint8_t *)malloc(m->arena_cap);
+    if (!m->pending || !m->sample_arena) {
+        free(m->pending); m->pending = NULL;
+        free(m->sample_arena); m->sample_arena = NULL;
+        fclose(m->fp); m->fp = NULL;
+        return false;
+    }
+    return true;
 }
 
 void mp4_muxer_set_hevc(OmniMp4Muxer *m, bool is_hevc, const uint8_t *vps, size_t vps_len) {
@@ -457,20 +461,14 @@ static void ensure_init_written(OmniMp4Muxer *m) {
 bool mp4_muxer_flush_fragment(OmniMp4Muxer *m) {
     if (!m || !m->fp || m->pending_count == 0) return true;
     ensure_init_written(m);
-    size_t flen = 0;
-    uint8_t *frag = fmp4_build_fragment_multi(m->seq_number++, m->base_decode_time,
-                                              m->pending, m->pending_count, &flen);
-    if (frag) {
-        fwrite(frag, 1, flen, m->fp);
-        fflush(m->fp);
-        free(frag);
-    }
+    fmp4_write_fragment_direct(m->fp, m->seq_number++, m->base_decode_time,
+                               m->pending, m->pending_count, m->sample_arena);
     for (size_t i = 0; i < m->pending_count; i++) {
         m->base_decode_time += m->pending[i].duration_ts;
         m->total_duration_ts += m->pending[i].duration_ts;
-        free(m->pending[i].data);
     }
     m->pending_count = 0;
+    m->arena_used = 0;
     m->frag_start_ms = 0;
     return true;
 }
@@ -499,6 +497,16 @@ bool mp4_muxer_write_nalu(OmniMp4Muxer *m, const uint8_t *nalu, size_t len, int6
         if (ntype != 1 && ntype != 5) return true;
         is_key = (ntype == 5);
     }
+
+    /* Start every recorded clip cleanly on an IDR keyframe (with 5s safety fallback) */
+    if (!m->got_first_keyframe) {
+        if (is_key || (omni_monotonic_ms() - m->opened_at_ms) >= 5000) {
+            m->got_first_keyframe = true;
+        } else {
+            return true;
+        }
+    }
+
     /* Flush fragment at keyframe boundary or every 2 seconds for crash resilience */
     if (m->pending_count > 0 && ((is_key && m->pending_count >= 15) ||
         (m->frag_start_ms > 0 && (pts_ms - m->frag_start_ms) >= 2000))) {
@@ -513,20 +521,36 @@ bool mp4_muxer_write_nalu(OmniMp4Muxer *m, const uint8_t *nalu, size_t len, int6
         m->pending_cap = nc;
     }
 
-    uint32_t dur_ts = 3600;
-    if (m->last_pts_ms >= 0 && pts_ms > m->last_pts_ms) {
-        int64_t d = pts_ms - m->last_pts_ms;
-        if (d > 5 && d < 2000) dur_ts = (uint32_t)(d * 90);
+    size_t need_arena = m->arena_used + 4 + len;
+    if (need_arena > m->arena_cap) {
+        size_t nc = m->arena_cap ? m->arena_cap * 2 : 262144;
+        while (nc < need_arena) nc *= 2;
+        uint8_t *na = (uint8_t *)realloc(m->sample_arena, nc);
+        if (!na) return false;
+        m->sample_arena = na;
+        m->arena_cap = nc;
+    }
+
+    uint32_t dur_ts = m->last_good_dur_ts ? m->last_good_dur_ts : 3000;
+    if (m->last_pts_ms >= 0) {
+        if (pts_ms == m->last_pts_ms) {
+            dur_ts = 1; /* Multi-slice frame with identical timestamp */
+        } else if (pts_ms > m->last_pts_ms) {
+            int64_t d = pts_ms - m->last_pts_ms;
+            if (d >= 5 && d < 2000) { dur_ts = (uint32_t)(d * 90); m->last_good_dur_ts = dur_ts; }
+        }
     }
     m->last_pts_ms = pts_ms;
     if (m->pending_count == 0) m->frag_start_ms = pts_ms;
 
-    uint8_t *copy = (uint8_t *)malloc(len);
-    if (!copy) return false;
-    memcpy(copy, nalu, len);
+    /* Store 4-byte AVCC/HVCC length prefix + NALU directly in contiguous arena (single fwrite on flush!) */
+    size_t off = m->arena_used;
+    put_be32(m->sample_arena + off, (uint32_t)len);
+    memcpy(m->sample_arena + off + 4, nalu, len);
+    m->arena_used = need_arena;
 
     Fmp4PendingSample *s = &m->pending[m->pending_count++];
-    s->data = copy;
+    s->arena_offset = off;
     s->size = (uint32_t)len;
     s->duration_ts = dur_ts;
     s->is_keyframe = is_key;
@@ -543,6 +567,10 @@ int mp4_muxer_close(OmniMp4Muxer *m) {
     m->fp = NULL;
     free(m->pending);
     m->pending = NULL;
+    free(m->sample_arena);
+    m->sample_arena = NULL;
+    m->arena_cap = 0;
+    m->arena_used = 0;
     int dur_s = (int)(m->total_duration_ts / m->timescale);
     return dur_s > 0 ? dur_s : 1;
 }

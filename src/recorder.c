@@ -52,16 +52,14 @@ static bool start_slot_locked(RecordingManager *rm, const CameraEntity *cam,
     ActiveRecording *slot = alloc_slot_locked(rm);
     if (!slot) return false;
 
-    memset(slot, 0, sizeof(*slot));
+    omni_mutex_lock(&slot->lock);
     omni_uuid_v4(slot->clip_id);
     omni_strlcpy(slot->camera_id, cam->id, sizeof(slot->camera_id));
     omni_strlcpy(slot->camera_name, cam->name, sizeof(slot->camera_name));
     slot->trigger_type = trigger;
     slot->motion_score = motion_score;
     slot->started_at_ms = omni_now_ms();
-    if (trigger == CLIP_TRIGGER_MOTION_ALERT) {
-        slot->expires_at_ms = slot->started_at_ms + 30000LL;
-    }
+    slot->expires_at_ms = (trigger == CLIP_TRIGGER_MOTION_ALERT) ? (slot->started_at_ms + 30000LL) : 0;
 
     char ts[32];
     omni_format_filename_ts(slot->started_at_ms, ts, sizeof(ts));
@@ -69,6 +67,7 @@ static bool start_slot_locked(RecordingManager *rm, const CameraEntity *cam,
              "%s%cclip_%s_%s.mp4", rm->db->recordings_dir, OMNI_PATH_SEP, cam->id, ts);
 
     if (!mp4_muxer_open(&slot->muxer, slot->file_path, 1280, 720)) {
+        omni_mutex_unlock(&slot->lock);
         return false;
     }
 
@@ -87,12 +86,28 @@ static bool start_slot_locked(RecordingManager *rm, const CameraEntity *cam,
 
     slot->active = true;
     rm->active_count++;
+    omni_mutex_unlock(&slot->lock);
     return true;
+}
+
+static void export_clip_to_custom_folder(OmniDatabase *db, RecordedClipEntity *clip) {
+    if (!db || !clip || !clip->file_path[0]) return;
+    CloudConfigEntity cc;
+    db_get_cloud_config(db, &cc);
+    if (cc.auto_save_to_device_folder && cc.custom_folder_path[0]) {
+        omni_mkdir_p(cc.custom_folder_path);
+        const char *base = strrchr(clip->file_path, OMNI_PATH_SEP);
+        base = base ? (base + 1) : clip->file_path;
+        snprintf(clip->local_export_uri, sizeof(clip->local_export_uri),
+                 "%s%c%s", cc.custom_folder_path, OMNI_PATH_SEP, base);
+        omni_file_copy(clip->file_path, clip->local_export_uri);
+    }
 }
 
 static bool finalize_slot_locked(RecordingManager *rm, ActiveRecording *slot,
                                  RecordedClipEntity *out_clip) {
     if (!slot || !slot->active) return false;
+    omni_mutex_lock(&slot->lock);
     int dur_s = mp4_muxer_close(&slot->muxer);
     int64_t wall_s = (omni_now_ms() - slot->started_at_ms) / 1000LL;
     if (wall_s > dur_s) dur_s = (int)wall_s;
@@ -112,24 +127,13 @@ static bool finalize_slot_locked(RecordingManager *rm, ActiveRecording *slot,
     omni_strlcpy(clip.file_path, slot->file_path, sizeof(clip.file_path));
     clip.cloud_sync_status = CLOUD_SYNC_LOCAL_ONLY;
 
-    /* Copy to custom local folder if configured */
-    CloudConfigEntity cc;
-    db_get_cloud_config(rm->db, &cc);
-    if (cc.auto_save_to_device_folder && cc.custom_folder_path[0]) {
-        omni_mkdir_p(cc.custom_folder_path);
-        const char *base = strrchr(slot->file_path, OMNI_PATH_SEP);
-        base = base ? (base + 1) : slot->file_path;
-        snprintf(clip.local_export_uri, sizeof(clip.local_export_uri),
-                 "%s%c%s", cc.custom_folder_path, OMNI_PATH_SEP, base);
-        omni_file_copy(slot->file_path, clip.local_export_uri);
-    }
-
     if (rm->rtsp) {
         rtsp_manager_set_recording_flag(rm->rtsp, slot->camera_id, false);
     }
 
     slot->active = false;
     if (rm->active_count > 0) rm->active_count--;
+    omni_mutex_unlock(&slot->lock);
     if (out_clip) *out_clip = clip;
     return true;
 }
@@ -140,10 +144,12 @@ void recorder_init(RecordingManager *rm, OmniDatabase *db, RtspStreamManager *rt
     rm->rtsp = rtsp;
     omni_mutex_init(&rm->lock);
     omni_cond_init(&rm->sched_cond);
+    for (int i = 0; i < OMNI_MAX_CAMERAS; i++) omni_mutex_init(&rm->slots[i].lock);
 }
 
 void recorder_destroy(RecordingManager *rm) {
     recorder_stop_all(rm);
+    for (int i = 0; i < OMNI_MAX_CAMERAS; i++) omni_mutex_destroy(&rm->slots[i].lock);
     omni_cond_destroy(&rm->sched_cond);
     omni_mutex_destroy(&rm->lock);
 }
@@ -187,6 +193,7 @@ bool recorder_stop(RecordingManager *rm, const char *camera_id) {
     db_set_persisted_recording(rm->db, camera_id, false);
 
     if (finalized) {
+        export_clip_to_custom_folder(rm->db, &clip);
         db_upsert_clip(rm->db, &clip);
         if (cb) cb(&clip, ud);
     }
@@ -212,12 +219,17 @@ void recorder_on_nalu(RecordingManager *rm, const char *camera_id,
                       const uint8_t *nalu, size_t len, int64_t pts_ms) {
     /* Lock-free fast path: 0 mutex acquisitions across all cameras when nothing is recording! */
     if (rm->active_count == 0) return;
+    /* Acquire per-camera slot lock & release global rm->lock BEFORE disk I/O so cameras NEVER block each other! */
     omni_mutex_lock(&rm->lock);
     ActiveRecording *slot = find_slot_locked(rm, camera_id);
-    if (slot) {
-        mp4_muxer_write_nalu(&slot->muxer, nalu, len, pts_ms);
-    }
+    if (slot) omni_mutex_lock(&slot->lock);
     omni_mutex_unlock(&rm->lock);
+    if (slot) {
+        if (slot->active && strcmp(slot->camera_id, camera_id) == 0) {
+            mp4_muxer_write_nalu(&slot->muxer, nalu, len, pts_ms);
+        }
+        omni_mutex_unlock(&slot->lock);
+    }
 }
 
 static bool schedule_targets_camera(const RecordingScheduleEntity *s, const char *cam_id) {
@@ -285,12 +297,14 @@ static void *scheduler_worker(void *arg) {
         void *ud = rm->on_clip_ud;
         omni_mutex_unlock(&rm->lock);
 
-        for (int i = 0; i < finished_count; i++) {
-            db_upsert_clip(rm->db, &finished[i]);
-            if (cb) cb(&finished[i], ud);
-        }
+        /* Resume rotated recordings FIRST (zero gap!), then export & save finalized clips outside rm->lock! */
         for (int i = 0; i < rotate_count; i++) {
             recorder_start(rm, rotate_cams[i], rotate_trigs[i], 0);
+        }
+        for (int i = 0; i < finished_count; i++) {
+            export_clip_to_custom_folder(rm->db, &finished[i]);
+            db_upsert_clip(rm->db, &finished[i]);
+            if (cb) cb(&finished[i], ud);
         }
 
         /* 2. Weekly schedules evaluation (start AND stop when window closes!) */
@@ -369,6 +383,9 @@ void recorder_stop_all(RecordingManager *rm) {
         }
     }
     omni_mutex_unlock(&rm->lock);
-    for (int i = 0; i < count; i++) db_upsert_clip(rm->db, &finished[i]);
+    for (int i = 0; i < count; i++) {
+        export_clip_to_custom_folder(rm->db, &finished[i]);
+        db_upsert_clip(rm->db, &finished[i]);
+    }
     free(finished);
 }

@@ -445,7 +445,7 @@ static void process_rtp_packet(RtspCameraStream *st, const uint8_t *pkt, size_t 
                 fu_buf[(*fu_len)++] = pay[1];
                 *fu_active = true;
             }
-            if (*fu_active && *fu_len + (pay_len - 3) < 512 * 1024) {
+            if (*fu_active && *fu_len + (pay_len - 3) < 1024 * 1024) {
                 memcpy(fu_buf + *fu_len, pay + 3, pay_len - 3);
                 *fu_len += (pay_len - 3);
                 if (end) {
@@ -482,7 +482,7 @@ static void process_rtp_packet(RtspCameraStream *st, const uint8_t *pkt, size_t 
             fu_buf[(*fu_len)++] = (uint8_t)((fu_ind & 0xE0) | (fu_hdr & 0x1F));
             *fu_active = true;
         }
-        if (*fu_active && *fu_len + (pay_len - 2) < 512 * 1024) {
+        if (*fu_active && *fu_len + (pay_len - 2) < 1024 * 1024) {
             memcpy(fu_buf + *fu_len, pay + 2, pay_len - 2);
             *fu_len += (pay_len - 2);
             if (end) {
@@ -584,7 +584,7 @@ static void rtsp_sleep_cancelable(RtspCameraStream *st, int ms) {
 
 static void *rtsp_stream_worker(void *arg) {
     RtspCameraStream *st = (RtspCameraStream *)arg;
-    uint8_t *fu_buf = (uint8_t *)malloc(512 * 1024);
+    uint8_t *fu_buf = (uint8_t *)malloc(1024 * 1024); /* 1 MB FU reassembly buffer for 4K/8MP keyframes */
     char *sdp = (char *)malloc(8192);
     size_t fu_len = 0;
     bool fu_active = false;
