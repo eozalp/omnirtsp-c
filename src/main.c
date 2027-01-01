@@ -7,6 +7,7 @@
 #include "storage_sync.h"
 #include "camera_node.h"
 #include "hub_server.h"
+#include "desktop_dock.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,7 @@ static void on_clip_finalized(const RecordedClipEntity *clip, void *ud) {
 }
 
 static int run_nvr_engine(const char *data_dir, int override_port, bool start_node,
+                          bool start_sidebar, int dock_edge_override, int dock_width_override,
                           const char *tls_cert, const char *tls_key, const char *reset_pass);
 
 #ifdef _WIN32
@@ -95,7 +97,7 @@ static void WINAPI win_svc_main(DWORD argc, LPSTR *argv) {
     g_svc_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
     g_svc_status.dwCurrentState = SERVICE_RUNNING;
     SetServiceStatus(g_svc_handle, &g_svc_status);
-    run_nvr_engine(g_svc_data_dir, g_svc_port, g_svc_node, g_svc_cert, g_svc_key, NULL);
+    run_nvr_engine(g_svc_data_dir, g_svc_port, g_svc_node, false, -1, 0, g_svc_cert, g_svc_key, NULL);
     g_svc_status.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(g_svc_handle, &g_svc_status);
 }
@@ -130,6 +132,9 @@ static void print_usage(const char *prog) {
            "  --data-dir <path>      Data/recordings directory (default: ./omniview_data)\n"
            "  --port <port>          Remote Hub HTTP/HTTPS port (default: 8088)\n"
            "  --node                 Also start Camera Node RTSP (8554) & Control (8555)\n"
+           "  --sidebar              Launch Always-on-Top Desktop Dock Sidebar (reserves screen edge)\n"
+           "  --dock-edge left|right Screen edge for Desktop Sidebar (default: right)\n"
+           "  --dock-width <px>      Width in pixels for Desktop Sidebar (260-800, default: 380)\n"
            "  --tls-cert <pem>       Enable HTTPS/WSS with PEM certificate\n"
            "  --tls-key <pem>        TLS private key PEM\n"
            "  --reset-password <p>   Set Remote Hub admin password\n"
@@ -146,6 +151,9 @@ int main(int argc, char **argv) {
     const char *tls_cert = NULL, *tls_key = NULL, *reset_pass = NULL;
     int override_port = 0;
     bool start_node = false;
+    bool start_sidebar = false;
+    int dock_edge_override = -1;
+    int dock_width_override = 0;
 #ifdef _WIN32
     bool run_as_service = false;
 #endif
@@ -156,6 +164,13 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) data_dir = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) override_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--node") == 0) start_node = true;
+        else if (strcmp(argv[i], "--sidebar") == 0) start_sidebar = true;
+        else if (strcmp(argv[i], "--dock-edge") == 0 && i + 1 < argc) {
+            const char *ev = argv[++i];
+            dock_edge_override = (omni_strcasecmp(ev, "left") == 0) ? 1 : 0;
+        } else if (strcmp(argv[i], "--dock-width") == 0 && i + 1 < argc) {
+            dock_width_override = atoi(argv[++i]);
+        }
         else if (strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) tls_cert = argv[++i];
         else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) tls_key = argv[++i];
         else if (strcmp(argv[i], "--reset-password") == 0 && i + 1 < argc) reset_pass = argv[++i];
@@ -182,10 +197,12 @@ int main(int argc, char **argv) {
         return StartServiceCtrlDispatcherA(tbl) ? 0 : 1;
     }
 #endif
-    return run_nvr_engine(data_dir, override_port, start_node, tls_cert, tls_key, reset_pass);
+    return run_nvr_engine(data_dir, override_port, start_node, start_sidebar,
+                          dock_edge_override, dock_width_override, tls_cert, tls_key, reset_pass);
 }
 
 static int run_nvr_engine(const char *data_dir, int override_port, bool start_node,
+                          bool start_sidebar, int dock_edge_override, int dock_width_override,
                           const char *tls_cert, const char *tls_key, const char *reset_pass) {
 
     if (!omni_platform_init()) { fprintf(stderr, "Platform init failed\n"); return 1; }
@@ -206,7 +223,8 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     CameraNodeServer *node = (CameraNodeServer *)calloc(1, sizeof(CameraNodeServer));
     StorageUploadQueue *uqueue = (StorageUploadQueue *)calloc(1, sizeof(StorageUploadQueue));
     RemoteHubServer *hub = (RemoteHubServer *)calloc(1, sizeof(RemoteHubServer));
-    if (!db || !rtsp || !motion || !recorder || !node || !uqueue || !hub) {
+    DesktopDock *dock = (DesktopDock *)calloc(1, sizeof(DesktopDock));
+    if (!db || !rtsp || !motion || !recorder || !node || !uqueue || !hub || !dock) {
         fprintf(stderr, "Out of memory\n"); return 1;
     }
 
@@ -266,6 +284,8 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     }
 
     hub_server_init(hub, db, rtsp, recorder, motion, node, uqueue);
+    desktop_dock_init(dock, db, hcfg.port);
+    hub->dock = dock;
     if (tls_cert && tls_key) {
         if (hub_server_enable_tls(hub, tls_cert, tls_key)) printf("[TLS] HTTPS/WSS enabled\n");
         else fprintf(stderr, "[TLS] Failed to load %s / %s\n", tls_cert, tls_key);
@@ -273,6 +293,20 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     if (!hub_server_start(hub)) {
         fprintf(stderr, "Failed to bind Hub server on port %d\n", hcfg.port);
         return 1;
+    }
+
+    DesktopDockConfig dcfg;
+    db_get_dock_config(db, &dcfg);
+    if (start_sidebar) dcfg.enabled = true;
+    if (dock_edge_override >= 0) dcfg.edge = dock_edge_override;
+    if (dock_width_override >= 260 && dock_width_override <= 800) dcfg.width_px = dock_width_override;
+    if (start_sidebar || dock_edge_override >= 0 || dock_width_override > 0) db_set_dock_config(db, &dcfg);
+    if (dcfg.enabled && desktop_dock_is_supported()) {
+        if (desktop_dock_start(dock, &dcfg)) {
+            printf("[DOCK] Desktop Sidebar docked on %s edge (%dpx, reserve=%s, topmost=%s)\n",
+                   dcfg.edge == 1 ? "LEFT" : "RIGHT", dcfg.width_px,
+                   dcfg.reserve_workarea ? "ON" : "OFF", dcfg.always_on_top ? "ON" : "OFF");
+        }
     }
 
     NetworkEndpoint eps[OMNI_MAX_ENDPOINTS];
@@ -290,7 +324,8 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
 
     while (g_keep_running && !hub->shutdown_requested) omni_sleep_ms(200);
 
-    printf("\n[SHUTDOWN] Stopping Hub, flushing fMP4 writers, draining upload queue...\n");
+    printf("\n[SHUTDOWN] Stopping Hub, restoring desktop dock, flushing fMP4 writers...\n");
+    desktop_dock_destroy(dock);
     hub_server_destroy(hub);
     camera_node_destroy(node);
     recorder_destroy(recorder);
@@ -298,7 +333,7 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     rtsp_manager_destroy(rtsp);
     motion_destroy(motion);
     db_destroy(db);
-    free(hub); free(uqueue); free(node); free(recorder); free(motion); free(rtsp); free(db);
+    free(dock); free(hub); free(uqueue); free(node); free(recorder); free(motion); free(rtsp); free(db);
 #ifdef OMNI_HAVE_LIBSSH2
     libssh2_exit();
 #endif

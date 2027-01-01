@@ -21,6 +21,7 @@ set(CORE_SOURCES
     src/camera_node.c
     src/hub_server.c
     src/hub_ui.c
+    src/desktop_dock.c
 )
 
 add_executable(omnirtsp ${CORE_SOURCES} src/main.c)
@@ -86,8 +87,8 @@ if(PkgConfig_FOUND)
 endif()
 
 if(WIN32)
-    target_link_libraries(omnirtsp PRIVATE ws2_32 iphlpapi advapi32 mpr)
-    target_link_libraries(omnirtsp_tests PRIVATE ws2_32 iphlpapi advapi32 mpr)
+    target_link_libraries(omnirtsp PRIVATE ws2_32 iphlpapi advapi32 mpr shell32 user32 gdi32)
+    target_link_libraries(omnirtsp_tests PRIVATE ws2_32 iphlpapi advapi32 mpr shell32 user32 gdi32)
     if(MSVC)
         target_compile_definitions(omnirtsp PRIVATE _CRT_SECURE_NO_WARNINGS)
         target_compile_definitions(omnirtsp_tests PRIVATE _CRT_SECURE_NO_WARNINGS)

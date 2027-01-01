@@ -304,6 +304,14 @@ typedef struct {
 } CameraNodeConfig;
 
 typedef struct {
+    bool enabled;
+    int edge;                  /* 0 = RIGHT, 1 = LEFT */
+    int width_px;              /* 260..800, default 380 */
+    bool always_on_top;        /* default true */
+    bool reserve_workarea;     /* true = push other desktop windows aside (AppBar/Strut) */
+} DesktopDockConfig;
+
+typedef struct {
     char interface_name[64];
     char ip_address[64];
     EndpointKind kind;

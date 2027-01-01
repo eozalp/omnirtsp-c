@@ -36,6 +36,7 @@ typedef struct {
     CloudConfigEntity cloud;
     RemoteHubConfig hub;
     CameraNodeConfig node;
+    DesktopDockConfig dock;
 } OmniDatabase;
 
 bool db_init(OmniDatabase *db, const char *data_dir);
@@ -76,6 +77,8 @@ void db_get_hub_config(OmniDatabase *db, RemoteHubConfig *out);
 bool db_set_hub_config(OmniDatabase *db, const RemoteHubConfig *cfg);
 void db_get_node_config(OmniDatabase *db, CameraNodeConfig *out);
 bool db_set_node_config(OmniDatabase *db, const CameraNodeConfig *cfg);
+void db_get_dock_config(OmniDatabase *db, DesktopDockConfig *out);
+bool db_set_dock_config(OmniDatabase *db, const DesktopDockConfig *cfg);
 
 /* Persisted manual recording camera IDs (auto-resume after reboot/crash) */
 void db_get_persisted_recordings(OmniDatabase *db, char *out_csv, size_t cap);

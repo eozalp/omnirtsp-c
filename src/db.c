@@ -270,6 +270,14 @@ bool db_init(OmniDatabase *db, const char *data_dir) {
         if (!sql_load_kv(db->sql, "node", &db->node, (int)sizeof(db->node))) {
             sql_save_kv(db->sql, "node", &db->node, (int)sizeof(db->node));
         }
+        if (!sql_load_kv(db->sql, "dock", &db->dock, (int)sizeof(db->dock))) {
+            db->dock.enabled = false;
+            db->dock.edge = 0; /* RIGHT */
+            db->dock.width_px = 380;
+            db->dock.always_on_top = true;
+            db->dock.reserve_workarea = true;
+            sql_save_kv(db->sql, "dock", &db->dock, (int)sizeof(db->dock));
+        }
         return true;
     }
     if (db->sql) { sqlite3_close(db->sql); db->sql = NULL; }
@@ -798,6 +806,29 @@ bool db_set_node_config(OmniDatabase *db, const CameraNodeConfig *cfg) {
     db->node = *cfg;
 #ifdef OMNI_HAVE_SQLITE3
     if (db->sql) sql_save_kv(db->sql, "node", &db->node, (int)sizeof(db->node));
+#endif
+    omni_mutex_unlock(&db->lock);
+    return true;
+}
+
+void db_get_dock_config(OmniDatabase *db, DesktopDockConfig *out) {
+    omni_mutex_lock(&db->lock);
+    if (db->dock.width_px < 260 || db->dock.width_px > 800) {
+        db->dock.width_px = 380;
+        db->dock.always_on_top = true;
+        db->dock.reserve_workarea = true;
+    }
+    *out = db->dock;
+    omni_mutex_unlock(&db->lock);
+}
+
+bool db_set_dock_config(OmniDatabase *db, const DesktopDockConfig *cfg) {
+    omni_mutex_lock(&db->lock);
+    db->dock = *cfg;
+    if (db->dock.width_px < 260) db->dock.width_px = 260;
+    if (db->dock.width_px > 800) db->dock.width_px = 800;
+#ifdef OMNI_HAVE_SQLITE3
+    if (db->sql) sql_save_kv(db->sql, "dock", &db->dock, (int)sizeof(db->dock));
 #endif
     omni_mutex_unlock(&db->lock);
     return true;

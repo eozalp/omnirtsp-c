@@ -8,6 +8,7 @@
 #include "motion.h"
 #include "camera_node.h"
 #include "storage_sync.h"
+#include "desktop_dock.h"
 
 #ifdef OMNI_HAVE_OPENSSL
 #include <openssl/ssl.h>
@@ -49,6 +50,7 @@ typedef struct {
     MotionEngine *motion;
     CameraNodeServer *node;
     StorageUploadQueue *upload_queue;
+    DesktopDock *dock;
 
     omni_mutex_t lock;
     omni_socket_t listen_sock;

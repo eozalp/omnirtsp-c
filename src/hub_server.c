@@ -1109,6 +1109,41 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         db_set_hub_config(srv->db, &hc);
         send_json(&conn, 200, "{\"ok\":true}");
     }
+    else if (strcmp(path, "/api/dock") == 0 && strcmp(method, "GET") == 0) {
+        DesktopDockConfig dc; db_get_dock_config(srv->db, &dc);
+        JsonBuf jb; jbuf_init(&jb, 512); jbuf_append_raw(&jb, "{");
+        jbuf_kv_bool(&jb, "enabled", dc.enabled, true);
+        jbuf_kv_bool(&jb, "running", srv->dock ? desktop_dock_is_running(srv->dock) : false, true);
+        jbuf_kv_bool(&jb, "supported", desktop_dock_is_supported(), true);
+        jbuf_kv_int(&jb, "edge", dc.edge, true);
+        jbuf_kv_int(&jb, "widthPx", dc.width_px, true);
+        jbuf_kv_bool(&jb, "alwaysOnTop", dc.always_on_top, true);
+        jbuf_kv_bool(&jb, "reserveWorkarea", dc.reserve_workarea, true);
+        jbuf_kv_str(&jb, "platformNote", desktop_dock_platform_note(), false);
+        jbuf_append_raw(&jb, "}");
+        send_json(&conn, 200, jb.data); jbuf_free(&jb);
+    }
+    else if (strcmp(path, "/api/dock") == 0 && strcmp(method, "POST") == 0) {
+        DesktopDockConfig dc; db_get_dock_config(srv->db, &dc);
+        json_get_bool(body, "enabled", &dc.enabled);
+        json_get_int(body, "edge", &dc.edge);
+        json_get_int(body, "widthPx", &dc.width_px);
+        json_get_bool(body, "alwaysOnTop", &dc.always_on_top);
+        json_get_bool(body, "reserveWorkarea", &dc.reserve_workarea);
+        if (dc.width_px < 260) dc.width_px = 260;
+        if (dc.width_px > 800) dc.width_px = 800;
+        db_set_dock_config(srv->db, &dc);
+        if (srv->dock) {
+            if (dc.enabled) desktop_dock_start(srv->dock, &dc);
+            else desktop_dock_stop(srv->dock);
+        }
+        JsonBuf jb; jbuf_init(&jb, 256); jbuf_append_raw(&jb, "{");
+        jbuf_kv_bool(&jb, "ok", true, true);
+        jbuf_kv_bool(&jb, "running", srv->dock ? desktop_dock_is_running(srv->dock) : false, true);
+        jbuf_kv_str(&jb, "platformNote", desktop_dock_platform_note(), false);
+        jbuf_append_raw(&jb, "}");
+        send_json(&conn, 200, jb.data); jbuf_free(&jb);
+    }
     else if (strcmp(path, "/api/shutdown") == 0 && strcmp(method, "POST") == 0) {
         send_json(&conn, 200, "{\"ok\":true,\"message\":\"Flushing fMP4 writers and shutting down...\"}");
         srv->shutdown_requested = true;

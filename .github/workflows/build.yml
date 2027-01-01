@@ -41,7 +41,7 @@ jobs:
         run: |
           mkdir dist-win
           Copy-Item build/Release/omnirtsp.exe dist-win/
-          Copy-Item START_OMNIVIEW.bat, STOP_OMNIVIEW.bat, INSTALL_WINDOWS_SERVICE.bat, UNINSTALL_WINDOWS_SERVICE.bat, README.md dist-win/
+          Copy-Item START_OMNIVIEW.bat, START_SIDEBAR.bat, STOP_OMNIVIEW.bat, INSTALL_WINDOWS_SERVICE.bat, UNINSTALL_WINDOWS_SERVICE.bat, README.md dist-win/
       - name: Upload Windows Portable Bundle
         uses: actions/upload-artifact@v4
         with:

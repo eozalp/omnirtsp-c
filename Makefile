@@ -17,7 +17,8 @@ CORE_SRC = \
 	src/storage_sync.c \
 	src/camera_node.c \
 	src/hub_server.c \
-	src/hub_ui.c
+	src/hub_ui.c \
+	src/desktop_dock.c
 
 # Auto-detect native production C libraries via pkg-config
 ifeq ($(shell pkg-config --exists sqlite3 2>/dev/null && echo yes),yes)
@@ -48,7 +49,7 @@ endif
 ifeq ($(OS),Windows_NT)
 	TARGET = omnirtsp.exe
 	TEST_TARGET = omnirtsp_tests.exe
-	LDFLAGS += -lws2_32 -liphlpapi -ladvapi32 -lmpr
+	LDFLAGS += -lws2_32 -liphlpapi -ladvapi32 -lmpr -lshell32 -luser32 -lgdi32
 else
 	TARGET = omnirtsp
 	TEST_TARGET = omnirtsp_tests

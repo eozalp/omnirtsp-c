@@ -236,6 +236,12 @@ static void test_timeline_schedule_thermal_and_hub(void) {
         db_get_persisted_recordings(tdb, csv, sizeof(csv));
         ASSERT_TRUE(csv[0] == '\0',
                     "Persisted recordings clear all");
+
+        DesktopDockConfig dcfg = { true, 1, 440, true, true }, dout;
+        db_set_dock_config(tdb, &dcfg);
+        db_get_dock_config(tdb, &dout);
+        ASSERT_TRUE(dout.enabled && dout.edge == 1 && dout.width_px == 440 && dout.reserve_workarea,
+                    "DesktopDockConfig SQLite3 persistence roundtrip");
         db_destroy(tdb);
     }
     free(tdb);
