@@ -205,7 +205,8 @@ static const char *UI_PART3 =
 "<div id='st-msg' style='font-size:13px;color:var(--cyan)'></div></div></section>"
 
 /* THIS DEVICE AS CAMERA */
-"<section id='tab-node' class='hidden'><div class='card'>"
+"<section id='tab-node' class='hidden'><div class='card'>";
+static const char *UI_PART3B =
 "<div class='card-title'><span data-i18n='nodeTitle'>Use This Device as a Camera</span><span class='chip' id='node-st'>OFF</span></div>"
 "<div id='node-info' class='sub-txt' data-i18n='nodeDesc'>Share this computer or phone's camera stream so another OmniView screen can watch it.</div>"
 "<div class='row'><button class='btn primary' onclick='api(\"/api/node/start\",\"POST\").then(loadNode)' data-i18n='nodeStart'>Turn On Camera Share</button>"
@@ -310,7 +311,8 @@ static const char *UI_PART4 =
 "const cc=document.getElementById('cam-count');if(cc)cc.textContent=camsCache.length+' '+tr('cams');"
 "camsCache.forEach(c=>{const b=document.getElementById('rb-'+c.id);if(b)b.textContent=c.isRecording?tr('stop'):tr('rec');});"
 "loadHealth().catch(()=>{});}"
-"function toggleLang(){lang=lang==='en'?'tr':'en';localStorage.setItem('omni_lang',lang);applyLang();toast(lang==='tr'?'Dil: T\\u00fcrk\\u00e7e':'Language: English');api('/api/hub','POST',{locale:lang}).catch(()=>{});}"
+"function toggleLang(){lang=lang==='en'?'tr':'en';localStorage.setItem('omni_lang',lang);applyLang();toast(lang==='tr'?'Dil: T\\u00fcrk\\u00e7e':'Language: English');api('/api/hub','POST',{locale:lang}).catch(()=>{});}";
+static const char *UI_PART4B =
 "function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}"
 "function toast(m){const e=document.getElementById('st-msg');if(e)e.textContent=m;const g=document.getElementById('global-toast');if(g){g.textContent=m;g.classList.add('show');clearTimeout(toastTmr);toastTmr=setTimeout(()=>g.classList.remove('show'),2600);}}"
 "function copyTxt(t){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast('Copied: '+t));else toast(t);}"
@@ -551,15 +553,18 @@ static char *g_combined_html = NULL;
 
 const char *hub_ui_get_html(void) {
     if (!g_combined_html) {
-        size_t l1 = strlen(UI_PART1), l2 = strlen(UI_PART2),
-               l3 = strlen(UI_PART3), l4 = strlen(UI_PART4), l5 = strlen(UI_PART5);
-        g_combined_html = (char *)malloc(l1 + l2 + l3 + l4 + l5 + 1);
+        const char *parts[] = { UI_PART1, UI_PART2, UI_PART3, UI_PART3B, UI_PART4, UI_PART4B, UI_PART5 };
+        size_t total = 0;
+        for (size_t i = 0; i < sizeof(parts)/sizeof(parts[0]); i++) total += strlen(parts[i]);
+        g_combined_html = (char *)malloc(total + 1);
         if (g_combined_html) {
-            memcpy(g_combined_html, UI_PART1, l1);
-            memcpy(g_combined_html + l1, UI_PART2, l2);
-            memcpy(g_combined_html + l1 + l2, UI_PART3, l3);
-            memcpy(g_combined_html + l1 + l2 + l3, UI_PART4, l4);
-            memcpy(g_combined_html + l1 + l2 + l3 + l4, UI_PART5, l5 + 1);
+            size_t off = 0;
+            for (size_t i = 0; i < sizeof(parts)/sizeof(parts[0]); i++) {
+                size_t l = strlen(parts[i]);
+                memcpy(g_combined_html + off, parts[i], l);
+                off += l;
+            }
+            g_combined_html[off] = '\0';
         }
     }
     return g_combined_html ? g_combined_html : "";
