@@ -320,16 +320,83 @@ static uint8_t *fmp4_build_fragment_multi(uint32_t seq_num, uint64_t base_decode
     return b.data;
 }
 
+static inline void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+
+static inline void put_be64(uint8_t *p, uint64_t v) {
+    put_be32(p, (uint32_t)(v >> 32));
+    put_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFULL));
+}
+
+bool fmp4_build_media_segment_into(uint32_t seq_num, uint64_t base_decode_time,
+                                   const uint8_t *nalu, size_t nalu_len,
+                                   uint32_t duration_ts, bool is_keyframe,
+                                   uint8_t **io_buf, size_t *io_cap, size_t headroom,
+                                   size_t *out_len) {
+    /* Fixed 112-byte single-sample fMP4 header (100B moof + 12B mdat/len) + raw NALU */
+    size_t seg_len = 112 + nalu_len;
+    size_t need = headroom + seg_len;
+    if (!*io_buf || *io_cap < need) {
+        size_t nc = *io_cap ? *io_cap : 8192;
+        while (nc < need) nc = (nc < 65536) ? (nc * 2) : (need + (need >> 2));
+        uint8_t *nb = (uint8_t *)realloc(*io_buf, nc);
+        if (!nb) { *out_len = 0; return false; }
+        *io_buf = nb;
+        *io_cap = nc;
+    }
+
+    uint32_t dur = duration_ts > 0 ? duration_ts : 3600;
+    uint8_t *p = *io_buf + headroom;
+
+    /* moof (100 bytes) */
+    put_be32(p + 0, 100); memcpy(p + 4, "moof", 4);
+    /* mfhd (16 bytes) */
+    put_be32(p + 8, 16);  memcpy(p + 12, "mfhd", 4);
+    put_be32(p + 16, 0);
+    put_be32(p + 20, seq_num);
+    /* traf (76 bytes) */
+    put_be32(p + 24, 76); memcpy(p + 28, "traf", 4);
+    /* tfhd (16 bytes) */
+    put_be32(p + 32, 16); memcpy(p + 36, "tfhd", 4);
+    put_be32(p + 40, 0x00020000U); /* default-base-is-moof */
+    put_be32(p + 44, 1);           /* track_id */
+    /* tfdt v1 (20 bytes) */
+    put_be32(p + 48, 20); memcpy(p + 52, "tfdt", 4);
+    put_be32(p + 56, 0x01000000U); /* version 1 */
+    put_be64(p + 60, base_decode_time);
+    /* trun (32 bytes): flags = data-offset|duration|size|flags */
+    put_be32(p + 68, 32); memcpy(p + 72, "trun", 4);
+    put_be32(p + 76, 0x000701U);
+    put_be32(p + 80, 1);           /* sample_count = 1 */
+    put_be32(p + 84, 108);         /* data_offset = moof(100) + mdat_hdr(8) */
+    put_be32(p + 88, dur);
+    put_be32(p + 92, (uint32_t)(nalu_len + 4));
+    put_be32(p + 96, is_keyframe ? 0x02000000U : 0x01010000U);
+    /* mdat (12 + nalu_len bytes) */
+    put_be32(p + 100, (uint32_t)(12 + nalu_len)); memcpy(p + 104, "mdat", 4);
+    put_be32(p + 108, (uint32_t)nalu_len);
+    if (nalu_len > 0) memcpy(p + 112, nalu, nalu_len);
+
+    *out_len = seg_len;
+    return true;
+}
+
 uint8_t *fmp4_build_media_segment(uint32_t seq_num, uint64_t base_decode_time,
                                   const uint8_t *nalu, size_t nalu_len,
                                   uint32_t duration_ts, bool is_keyframe,
                                   size_t *out_len) {
-    Fmp4PendingSample s;
-    s.data = (uint8_t *)nalu;
-    s.size = (uint32_t)nalu_len;
-    s.duration_ts = duration_ts > 0 ? duration_ts : 3600;
-    s.is_keyframe = is_keyframe;
-    return fmp4_build_fragment_multi(seq_num, base_decode_time, &s, 1, out_len);
+    uint8_t *buf = NULL;
+    size_t cap = 0;
+    if (!fmp4_build_media_segment_into(seq_num, base_decode_time, nalu, nalu_len,
+                                       duration_ts, is_keyframe, &buf, &cap, 0, out_len)) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
 }
 
 bool mp4_muxer_open(OmniMp4Muxer *m, const char *path, uint32_t width, uint32_t height) {

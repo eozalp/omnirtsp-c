@@ -321,13 +321,13 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     printf(" DB Engine : %s\n", db_using_sqlite(db) ? "SQLite3 (WAL mode)" : "In-Memory");
     printf(" Recording : Crash-proof Fragmented MP4 (fMP4)\n");
     printf(" Live Video: WebSocket fMP4 (MSE)%s\n", media_decoder_available() ? " + Native libav/JPEG" : "");
-    printf(" Protocol  : %s (16-thread bounded pool)\n", hub->tls_enabled ? "HTTPS/WSS" : "HTTP/WS");
+    printf(" Protocol  : %s (%d-worker bounded pool)\n", hub->tls_enabled ? "HTTPS/WSS" : "HTTP/WS", HUB_POOL_WORKERS);
     printf(" Login     : %s / (default: omniview)\n", hcfg.username);
     for (int i = 0; i < ep_n; i++) printf(" Web UI    : %s (%s)\n", eps[i].url, eps[i].interface_name);
     printf("============================================================\n");
     fflush(stdout);
 
-    while (g_keep_running && !hub->shutdown_requested) omni_sleep_ms(200);
+    while (g_keep_running && !hub->shutdown_requested) omni_sleep_ms(500);
 
     printf("\n[SHUTDOWN] Stopping Hub, restoring desktop dock, flushing fMP4 writers...\n");
     desktop_dock_destroy(dock);

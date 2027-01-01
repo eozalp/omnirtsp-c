@@ -759,15 +759,17 @@ void storage_queue_init(StorageUploadQueue *q, OmniDatabase *db) {
     omni_mutex_init(&q->lock);
     omni_cond_init(&q->cond);
     q->running = true;
-    if (omni_thread_create(&q->worker, upload_queue_worker, q)) q->started = true;
+    q->started = false; /* Lazily spawned on first queued clip -> 0 idle threads when cloud backup unused */
 }
 
 void storage_queue_destroy(StorageUploadQueue *q) {
     omni_mutex_lock(&q->lock);
     q->running = false;
     omni_cond_broadcast(&q->cond);
+    bool was_started = q->started;
+    q->started = false;
     omni_mutex_unlock(&q->lock);
-    if (q->started) { omni_thread_join(q->worker); q->started = false; }
+    if (was_started) { omni_thread_join(q->worker); }
     omni_cond_destroy(&q->cond);
     omni_mutex_destroy(&q->lock);
 }
@@ -775,10 +777,13 @@ void storage_queue_destroy(StorageUploadQueue *q) {
 bool storage_queue_enqueue(StorageUploadQueue *q, const char *clip_id) {
     if (!q || !clip_id || !clip_id[0]) return false;
     omni_mutex_lock(&q->lock);
-    if (q->count >= STORAGE_QUEUE_MAX) { omni_mutex_unlock(&q->lock); return false; }
+    if (!q->running || q->count >= STORAGE_QUEUE_MAX) { omni_mutex_unlock(&q->lock); return false; }
     omni_strlcpy(q->clip_ids[q->tail], clip_id, sizeof(q->clip_ids[q->tail]));
     q->tail = (q->tail + 1) % STORAGE_QUEUE_MAX;
     q->count++;
+    if (!q->started) {
+        if (omni_thread_create(&q->worker, upload_queue_worker, q)) q->started = true;
+    }
     omni_cond_signal(&q->cond);
     omni_mutex_unlock(&q->lock);
     return true;

@@ -66,5 +66,11 @@ uint8_t *fmp4_build_media_segment(uint32_t seq_num, uint64_t base_decode_time,
                                   const uint8_t *nalu, size_t nalu_len,
                                   uint32_t duration_ts, bool is_keyframe,
                                   size_t *out_len);
+/* Zero-allocation-in-steady-state media segment builder: writes 112+nalu_len fMP4 bytes at (*io_buf)+headroom */
+bool fmp4_build_media_segment_into(uint32_t seq_num, uint64_t base_decode_time,
+                                   const uint8_t *nalu, size_t nalu_len,
+                                   uint32_t duration_ts, bool is_keyframe,
+                                   uint8_t **io_buf, size_t *io_cap, size_t headroom,
+                                   size_t *out_len);
 
 #endif /* OMNI_MP4_MUXER_H */

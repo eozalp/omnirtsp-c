@@ -270,6 +270,20 @@ static void test_timeline_schedule_thermal_and_hub(void) {
                 "Offline QR Code SVG generation (V2 25+8=33)");
     free(qr);
 
+    /* 7. Zero-alloc reusable fMP4 media segment builder with headroom */
+    uint8_t *reuse_buf = NULL;
+    size_t reuse_cap = 0, out_len1 = 0, out_len2 = 0;
+    const uint8_t fake_nal1[16] = { 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const uint8_t fake_nal2[20] = { 0x41, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    bool b1 = fmp4_build_media_segment_into(1, 0, fake_nal1, sizeof(fake_nal1), 3000, true, &reuse_buf, &reuse_cap, 10, &out_len1);
+    uint8_t *ptr1 = reuse_buf;
+    bool b2 = fmp4_build_media_segment_into(2, 3000, fake_nal2, sizeof(fake_nal2), 3000, false, &reuse_buf, &reuse_cap, 10, &out_len2);
+    ASSERT_TRUE(b1 && b2 && reuse_buf == ptr1 && out_len1 == 112 + sizeof(fake_nal1) && out_len2 == 112 + sizeof(fake_nal2) &&
+                memcmp(reuse_buf + 14, "moof", 4) == 0 && memcmp(reuse_buf + 114, "mdat", 4) == 0 &&
+                memcmp(reuse_buf + 122, fake_nal2, sizeof(fake_nal2)) == 0,
+                "Zero-alloc fmp4_build_media_segment_into reuses buffer + exact layout");
+    free(reuse_buf);
+
     char exe_p[512] = {0};
     omni_get_executable_path(exe_p, sizeof(exe_p));
     ASSERT_TRUE(exe_p[0] != '\0',

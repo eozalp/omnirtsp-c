@@ -21,9 +21,14 @@ typedef struct {
 
 #define OMNI_FMP4_RING_CAP 64
 
+#define OMNI_FMP4_WS_HEADROOM 10
+
 typedef struct {
-    uint8_t *data;
+    uint8_t *data;   /* Persistent buffer: [ws_off..10) = RFC 6455 header, [10..10+len) = fMP4 segment */
+    size_t cap;
     size_t len;
+    size_t ws_off;
+    size_t ws_len;
     uint32_t seq;
     bool is_keyframe;
 } Fmp4RingSlot;
@@ -53,8 +58,10 @@ typedef struct {
     int64_t last_jpeg_ms;
     int64_t jpeg_demand_ms;
 
-    /* Zero-drop 64-slot ring buffer of live fMP4 segments for WebSocket MSE subscribers */
+    /* Zero-drop, zero-malloc-in-steady-state 64-slot ring buffer of pre-framed WebSocket fMP4 segments */
     Fmp4RingSlot fmp4_ring[OMNI_FMP4_RING_CAP];
+    uint8_t *fmp4_stage_buf; /* Owned exclusively by rtsp_stream_worker; pointer-swapped into ring slot */
+    size_t fmp4_stage_cap;
     uint32_t fmp4_seq;
     uint64_t fmp4_base_ts;
     uint32_t last_rtp_ts;
@@ -111,6 +118,11 @@ bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
                                  uint32_t *in_out_seq, bool *out_is_keyframe,
                                  uint8_t **io_buf, size_t *io_cap, size_t headroom,
                                  size_t *out_len, int timeout_ms);
+/* Pre-framed WebSocket variant: copies ready-to-send RFC 6455 binary frame directly into io_buf */
+bool rtsp_manager_wait_fmp4_ws_into(RtspStreamManager *mgr, const char *camera_id,
+                                    uint32_t *in_out_seq, bool *out_is_keyframe,
+                                    uint8_t **io_buf, size_t *io_cap,
+                                    size_t *out_len, int timeout_ms);
 /* Non-blocking compatibility wrapper */
 bool rtsp_manager_get_fmp4_segment(RtspStreamManager *mgr, const char *camera_id,
                                    uint32_t *in_out_seq, bool *out_is_keyframe,

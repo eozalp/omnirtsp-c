@@ -249,7 +249,13 @@ bool omni_thread_create(omni_thread_t *t, omni_thread_fn fn, void *arg) {
     *t = (HANDLE)h;
     return true;
 #else
-    return pthread_create(t, NULL, fn, arg) == 0;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    /* Compact 512 KB stack instead of 8 MB Linux default (slashes process VSZ by ~16x) */
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    int rc = pthread_create(t, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc == 0;
 #endif
 }
 

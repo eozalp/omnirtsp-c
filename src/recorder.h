@@ -25,6 +25,7 @@ typedef struct {
     OmniDatabase *db;
     RtspStreamManager *rtsp;
     omni_mutex_t lock;
+    omni_cond_t sched_cond;
     ActiveRecording slots[OMNI_MAX_CAMERAS];
     omni_thread_t sched_thread;
     volatile bool running;

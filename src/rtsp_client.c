@@ -297,17 +297,40 @@ static void emit_nalu(RtspCameraStream *st, const uint8_t *nalu, size_t len,
         st->fmp4_base_ts += dur_ts;
         omni_mutex_unlock(&st->lock);
 
-        /* Allocate & build fMP4 box outside lock for zero lock contention */
+        /* Build fMP4 + pre-frame RFC 6455 WebSocket header into reusable staging buffer outside lock (0 malloc/frame!) */
         size_t flen = 0;
-        uint8_t *seg = fmp4_build_media_segment(next_seq, bdt, nalu, len, dur_ts, is_key, &flen);
-        if (seg) {
+        if (fmp4_build_media_segment_into(next_seq, bdt, nalu, len, dur_ts, is_key,
+                                          &st->fmp4_stage_buf, &st->fmp4_stage_cap,
+                                          OMNI_FMP4_WS_HEADROOM, &flen)) {
+            size_t hlen = (flen < 126) ? 2 : (flen < 65536 ? 4 : 10);
+            size_t ws_off = OMNI_FMP4_WS_HEADROOM - hlen;
+            uint8_t *wp = st->fmp4_stage_buf + ws_off;
+            wp[0] = 0x82; /* FIN + Binary opcode */
+            if (hlen == 2) {
+                wp[1] = (uint8_t)flen;
+            } else if (hlen == 4) {
+                wp[1] = 126;
+                wp[2] = (uint8_t)(flen >> 8);
+                wp[3] = (uint8_t)(flen & 0xFF);
+            } else {
+                wp[1] = 127;
+                for (int i = 0; i < 8; i++) wp[2 + i] = (uint8_t)((uint64_t)flen >> ((7 - i) * 8));
+            }
+
+            /* ~20ns critical section: pointer-swap staging buffer into ring slot so buffers recycle forever */
             omni_mutex_lock(&st->lock);
             Fmp4RingSlot *slot = &st->fmp4_ring[next_seq % OMNI_FMP4_RING_CAP];
-            free(slot->data);
-            slot->data = seg;
+            uint8_t *old_buf = slot->data;
+            size_t old_cap = slot->cap;
+            slot->data = st->fmp4_stage_buf;
+            slot->cap = st->fmp4_stage_cap;
             slot->len = flen;
+            slot->ws_off = ws_off;
+            slot->ws_len = hlen + flen;
             slot->seq = next_seq;
             slot->is_keyframe = is_key;
+            st->fmp4_stage_buf = old_buf;
+            st->fmp4_stage_cap = old_cap;
             st->fmp4_seq = next_seq;
             omni_cond_broadcast(&st->fmp4_cond);
             omni_mutex_unlock(&st->lock);
@@ -776,9 +799,15 @@ void rtsp_manager_sync_camera(RtspStreamManager *mgr, const CameraEntity *cam) {
         for (int r = 0; r < OMNI_FMP4_RING_CAP; r++) {
             free(found->fmp4_ring[r].data);
             found->fmp4_ring[r].data = NULL;
+            found->fmp4_ring[r].cap = 0;
             found->fmp4_ring[r].len = 0;
+            found->fmp4_ring[r].ws_off = 0;
+            found->fmp4_ring[r].ws_len = 0;
             found->fmp4_ring[r].seq = 0;
         }
+        free(found->fmp4_stage_buf);
+        found->fmp4_stage_buf = NULL;
+        found->fmp4_stage_cap = 0;
         found->fmp4_seq = 0; found->fmp4_base_ts = 0;
         found->has_last_rtp_ts = false; found->last_fmp4_pts_ms = 0;
         memset(&found->telemetry, 0, sizeof(found->telemetry));
@@ -835,9 +864,15 @@ void rtsp_manager_remove_camera(RtspStreamManager *mgr, const char *camera_id) {
             for (int r = 0; r < OMNI_FMP4_RING_CAP; r++) {
                 free(st->fmp4_ring[r].data);
                 st->fmp4_ring[r].data = NULL;
+                st->fmp4_ring[r].cap = 0;
                 st->fmp4_ring[r].len = 0;
+                st->fmp4_ring[r].ws_off = 0;
+                st->fmp4_ring[r].ws_len = 0;
                 st->fmp4_ring[r].seq = 0;
             }
+            free(st->fmp4_stage_buf);
+            st->fmp4_stage_buf = NULL;
+            st->fmp4_stage_cap = 0;
             omni_mutex_unlock(&st->lock);
             if (mgr->count > 0) mgr->count--;
             break;
@@ -868,7 +903,15 @@ void rtsp_manager_stop_all(RtspStreamManager *mgr) {
         for (int r = 0; r < OMNI_FMP4_RING_CAP; r++) {
             free(mgr->streams[i].fmp4_ring[r].data);
             mgr->streams[i].fmp4_ring[r].data = NULL;
+            mgr->streams[i].fmp4_ring[r].cap = 0;
+            mgr->streams[i].fmp4_ring[r].len = 0;
+            mgr->streams[i].fmp4_ring[r].ws_off = 0;
+            mgr->streams[i].fmp4_ring[r].ws_len = 0;
+            mgr->streams[i].fmp4_ring[r].seq = 0;
         }
+        free(mgr->streams[i].fmp4_stage_buf);
+        mgr->streams[i].fmp4_stage_buf = NULL;
+        mgr->streams[i].fmp4_stage_cap = 0;
         omni_mutex_unlock(&mgr->streams[i].lock);
     }
     mgr->count = 0;
@@ -984,10 +1027,10 @@ bool rtsp_manager_capture_jpeg(RtspStreamManager *mgr, const char *camera_id,
     return false;
 }
 
-bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
-                                 uint32_t *in_out_seq, bool *out_is_keyframe,
-                                 uint8_t **io_buf, size_t *io_cap, size_t headroom,
-                                 size_t *out_len, int timeout_ms) {
+static bool rtsp_wait_fmp4_common(RtspStreamManager *mgr, const char *camera_id,
+                                  uint32_t *in_out_seq, bool *out_is_keyframe,
+                                  uint8_t **io_buf, size_t *io_cap, size_t headroom,
+                                  bool preframed_ws, size_t *out_len, int timeout_ms) {
     *out_len = 0;
     if (out_is_keyframe) *out_is_keyframe = false;
 
@@ -1025,7 +1068,9 @@ bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
         }
         Fmp4RingSlot *sl = &st->fmp4_ring[want % OMNI_FMP4_RING_CAP];
         if (sl->data && sl->len > 0 && sl->seq == want) {
-            size_t need = headroom + sl->len;
+            const uint8_t *src = preframed_ws ? (sl->data + sl->ws_off) : (sl->data + OMNI_FMP4_WS_HEADROOM);
+            size_t copy_len = preframed_ws ? sl->ws_len : sl->len;
+            size_t need = headroom + copy_len;
             if (*io_cap < need) {
                 size_t nc = *io_cap ? *io_cap * 2 : 65536;
                 while (nc < need) nc *= 2;
@@ -1033,8 +1078,8 @@ bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
                 if (nb) { *io_buf = nb; *io_cap = nc; }
             }
             if (*io_buf && *io_cap >= need) {
-                memcpy(*io_buf + headroom, sl->data, sl->len);
-                *out_len = sl->len;
+                memcpy(*io_buf + headroom, src, copy_len);
+                *out_len = copy_len;
                 *in_out_seq = sl->seq;
                 if (out_is_keyframe) *out_is_keyframe = sl->is_keyframe;
                 ok = true;
@@ -1043,6 +1088,22 @@ bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
     }
     omni_mutex_unlock(&st->lock);
     return ok;
+}
+
+bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
+                                 uint32_t *in_out_seq, bool *out_is_keyframe,
+                                 uint8_t **io_buf, size_t *io_cap, size_t headroom,
+                                 size_t *out_len, int timeout_ms) {
+    return rtsp_wait_fmp4_common(mgr, camera_id, in_out_seq, out_is_keyframe,
+                                 io_buf, io_cap, headroom, false, out_len, timeout_ms);
+}
+
+bool rtsp_manager_wait_fmp4_ws_into(RtspStreamManager *mgr, const char *camera_id,
+                                    uint32_t *in_out_seq, bool *out_is_keyframe,
+                                    uint8_t **io_buf, size_t *io_cap,
+                                    size_t *out_len, int timeout_ms) {
+    return rtsp_wait_fmp4_common(mgr, camera_id, in_out_seq, out_is_keyframe,
+                                 io_buf, io_cap, 0, true, out_len, timeout_ms);
 }
 
 bool rtsp_manager_wait_fmp4_segment(RtspStreamManager *mgr, const char *camera_id,

@@ -336,26 +336,19 @@ static void *detached_stream_worker(void *arg) {
             int64_t wait_start = omni_monotonic_ms();
             int idle_secs = 0;
             int frame_tick = 0;
-            /* Single reusable TX buffer with 10-byte WS header headroom -> 0 malloc/free & 1 send() per frame! */
+            /* Single reusable TX buffer receiving pre-framed RFC 6455 packets -> 0 malloc/free & 1 send() per frame! */
             uint8_t *tx_buf = NULL;
             size_t tx_cap = 0;
             while (ok && srv->running) {
                 if ((frame_tick++ & 15) == 0 && !ws_drain_client_frames(&conn)) break;
-                size_t seg_len = 0; bool is_key = false;
-                if (rtsp_manager_wait_fmp4_into(srv->rtsp, da->cam_id, &last_seq,
-                                                &is_key, &tx_buf, &tx_cap, 10, &seg_len, 1000)) {
+                size_t ws_len = 0; bool is_key = false;
+                if (rtsp_manager_wait_fmp4_ws_into(srv->rtsp, da->cam_id, &last_seq,
+                                                   &is_key, &tx_buf, &tx_cap, &ws_len, 1000)) {
                     if (!got_keyframe && !is_key && (omni_monotonic_ms() - wait_start) < 2500) {
                         continue;
                     }
                     got_keyframe = true;
-                    /* Prepend RFC 6455 header directly before payload at offset 10 for single-syscall send() */
-                    size_t hlen = (seg_len < 126) ? 2 : (seg_len < 65536 ? 4 : 10);
-                    uint8_t *p = tx_buf + (10 - hlen);
-                    p[0] = 0x82;
-                    if (hlen == 2) { p[1] = (uint8_t)seg_len; }
-                    else if (hlen == 4) { p[1] = 126; p[2] = (uint8_t)(seg_len >> 8); p[3] = (uint8_t)(seg_len & 0xFF); }
-                    else { p[1] = 127; for (int i = 0; i < 8; i++) p[2 + i] = (uint8_t)((uint64_t)seg_len >> ((7 - i) * 8)); }
-                    ok = conn_send_all(&conn, p, hlen + seg_len) >= 0;
+                    ok = conn_send_all(&conn, tx_buf, ws_len) >= 0;
                     idle_secs = 0;
                 } else {
                     if (!ws_drain_client_frames(&conn)) break;
@@ -445,20 +438,24 @@ static void stream_clip_file(HubConn *c, const char *file_path, const char *rang
 
     FILE *f = fopen(file_path, "rb");
     if (!f) return;
+    setvbuf(f, NULL, _IOFBF, 65536);
+    omni_socket_tune_low_latency(c->sock, 0, 524288);
 #ifdef _WIN32
     _fseeki64(f, start, SEEK_SET);
 #else
     fseeko(f, (off_t)start, SEEK_SET);
 #endif
-    uint8_t buf[32768];
+    uint8_t *buf = (uint8_t *)malloc(65536);
+    if (!buf) { fclose(f); return; }
     int64_t rem = clen;
     while (rem > 0) {
-        size_t to_read = (rem < (int64_t)sizeof(buf)) ? (size_t)rem : sizeof(buf);
+        size_t to_read = (rem < 65536) ? (size_t)rem : 65536;
         size_t n = fread(buf, 1, to_read, f);
         if (n == 0) break;
         if (conn_send_all(c, buf, n) < 0) break;
         rem -= (int64_t)n;
     }
+    free(buf);
     fclose(f);
 }
 
@@ -606,12 +603,12 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         if (client_wants_close) break; continue;
     }
 
-    /* WebSocket fMP4 Live Video: detach from 16-worker REST pool immediately! */
+    /* WebSocket fMP4 Live Video: detach from worker REST pool immediately! */
     if (strncmp(path, "/ws/cameras/", 12) == 0) {
         char ws_key[128] = {0};
         if (!extract_header(req, "Sec-WebSocket-Key", ws_key, sizeof(ws_key)) || !ws_key[0]) {
             send_json(&conn, 400, "{\"error\":\"Missing Sec-WebSocket-Key\"}");
-            free(req); goto cleanup;
+            goto ka_done;
         }
         if (spawn_detached_stream(srv, &conn, path + 12, ws_key, true)) {
             return; /* ownership of conn transferred; req belongs to pool worker */
@@ -675,8 +672,8 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         jbuf_free(&jb);
     }
     else if (strcmp(path, "/api/cameras") == 0 && strcmp(method, "GET") == 0) {
-        CameraEntity cams[OMNI_MAX_CAMERAS];
-        int n = db_get_cameras(srv->db, cams, OMNI_MAX_CAMERAS);
+        CameraEntity *cams = (CameraEntity *)malloc(OMNI_MAX_CAMERAS * sizeof(CameraEntity));
+        int n = cams ? db_get_cameras(srv->db, cams, OMNI_MAX_CAMERAS) : 0;
         JsonBuf jb; jbuf_init(&jb, 4096);
         jbuf_append_raw(&jb, "[");
         for (int i = 0; i < n; i++) {
@@ -719,6 +716,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         jbuf_append_raw(&jb, "]");
         send_json(&conn, 200, jb.data);
         jbuf_free(&jb);
+        free(cams);
     }
     else if (strcmp(path, "/api/cameras") == 0 && strcmp(method, "POST") == 0) {
         CameraEntity cam;
@@ -956,8 +954,8 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         send_json(&conn, 200, jb.data); jbuf_free(&jb); free(list);
     }
     else if (strcmp(path, "/api/schedules") == 0 && strcmp(method, "GET") == 0) {
-        RecordingScheduleEntity scheds[OMNI_MAX_SCHEDULES];
-        int n = db_get_schedules(srv->db, scheds, OMNI_MAX_SCHEDULES);
+        RecordingScheduleEntity *scheds = (RecordingScheduleEntity *)malloc(OMNI_MAX_SCHEDULES * sizeof(RecordingScheduleEntity));
+        int n = scheds ? db_get_schedules(srv->db, scheds, OMNI_MAX_SCHEDULES) : 0;
         JsonBuf jb; jbuf_init(&jb, 4096); jbuf_append_raw(&jb, "[");
         for (int i = 0; i < n; i++) {
             if (i > 0) jbuf_append_raw(&jb, ",");
@@ -973,7 +971,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             jbuf_append_raw(&jb, "}");
         }
         jbuf_append_raw(&jb, "]");
-        send_json(&conn, 200, jb.data); jbuf_free(&jb);
+        send_json(&conn, 200, jb.data); jbuf_free(&jb); free(scheds);
     }
     else if (strcmp(path, "/api/schedules") == 0 && strcmp(method, "POST") == 0) {
         RecordingScheduleEntity sc; memset(&sc, 0, sizeof(sc));
@@ -1238,14 +1236,15 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         cc.retention_enabled = true; cc.retention_days = 7; cc.retention_hours = 0; cc.retention_minutes = 0;
         cc.min_free_space_mb = 1024;
         db_set_cloud_config(srv->db, &cc);
-        CameraEntity cams[OMNI_MAX_CAMERAS];
-        int cn = db_get_cameras(srv->db, cams, OMNI_MAX_CAMERAS);
+        CameraEntity *cams = (CameraEntity *)malloc(OMNI_MAX_CAMERAS * sizeof(CameraEntity));
+        int cn = cams ? db_get_cameras(srv->db, cams, OMNI_MAX_CAMERAS) : 0;
         int started = 0;
         for (int i = 0; i < cn; i++) {
             if (cams[i].is_enabled && !recorder_is_recording(srv->recorder, cams[i].id)) {
                 if (recorder_start(srv->recorder, cams[i].id, CLIP_TRIGGER_MANUAL, 0)) started++;
             }
         }
+        free(cams);
         char out[128];
         snprintf(out, sizeof(out), "{\"ok\":true,\"started\":%d,\"total\":%d}", started, cn);
         send_json(&conn, 200, out);

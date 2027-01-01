@@ -137,10 +137,12 @@ void recorder_init(RecordingManager *rm, OmniDatabase *db, RtspStreamManager *rt
     rm->db = db;
     rm->rtsp = rtsp;
     omni_mutex_init(&rm->lock);
+    omni_cond_init(&rm->sched_cond);
 }
 
 void recorder_destroy(RecordingManager *rm) {
     recorder_stop_all(rm);
+    omni_cond_destroy(&rm->sched_cond);
     omni_mutex_destroy(&rm->lock);
 }
 
@@ -157,6 +159,7 @@ bool recorder_start(RecordingManager *rm, const char *camera_id,
     if (!db_get_camera(rm->db, camera_id, &cam)) return false;
     omni_mutex_lock(&rm->lock);
     bool ok = start_slot_locked(rm, &cam, trigger, motion_score);
+    if (ok) omni_cond_signal(&rm->sched_cond);
     omni_mutex_unlock(&rm->lock);
     if (ok && trigger == CLIP_TRIGGER_MANUAL) {
         db_set_persisted_recording(rm->db, camera_id, true);
@@ -321,7 +324,16 @@ static void *scheduler_worker(void *arg) {
             last_retention_ms = now;
         }
 
-        for (int w = 0; w < 20 && rm->running; w++) omni_sleep_ms(100);
+        /* Event-driven condvar wait: 2s when recording active, 15s when idle (150x fewer wakeups!) */
+        omni_mutex_lock(&rm->lock);
+        if (rm->running) {
+            bool has_active = false;
+            for (int i = 0; i < OMNI_MAX_CAMERAS; i++) {
+                if (rm->slots[i].active) { has_active = true; break; }
+            }
+            omni_cond_timedwait(&rm->sched_cond, &rm->lock, has_active ? 2000 : 15000);
+        }
+        omni_mutex_unlock(&rm->lock);
     }
     free(finished); free(scheds); free(cams);
     return NULL;
@@ -336,7 +348,10 @@ void recorder_start_scheduler(RecordingManager *rm) {
 }
 
 void recorder_stop_all(RecordingManager *rm) {
+    omni_mutex_lock(&rm->lock);
     rm->running = false;
+    omni_cond_broadcast(&rm->sched_cond);
+    omni_mutex_unlock(&rm->lock);
     if (rm->sched_started) {
         omni_thread_join(rm->sched_thread);
         rm->sched_started = false;
