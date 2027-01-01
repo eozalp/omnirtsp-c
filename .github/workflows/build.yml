@@ -157,19 +157,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          cat <<EOF > release-notes.md
+          ## OmniView RTSP ${TAG}
+
+          Portable, self-contained Pure C11 NVR & Camera Hub for **Windows** and **Linux**.
+
+          ### Downloads
+          - **\`omnirtsp-${TAG}-windows-x64-single.exe\`** — **Single-file Windows EXE (Zero DLLs!)**: SQLite3, libcurl (S3/WebDAV/FTP/GDrive), OpenSSL (HTTPS/WSS), libssh2 (SFTP), libturbojpeg, Windows SMB2/3, Windows AppBar Desktop Dock, Autostart, and full EN/TR Web UI. Copy anywhere and run.
+          - **\`omnirtsp-${TAG}-windows-x64-portable.zip\`** — **Full Windows Portable Bundle**: Everything above **plus FFmpeg** (native H.264 decoding for motion detection & JPEG snapshots), all runtime DLLs, and one-click \`START_OMNIVIEW.bat\` / \`START_SIDEBAR.bat\` / Windows Service scripts.
+          - **\`omnirtsp-${TAG}-linux-x86_64-portable.tar.gz\`** — **Self-Contained Linux x86_64 Bundle**: All 6 native C libraries bundled in \`lib/\` + \`start.sh\` / \`stop.sh\` / systemd installer.
+
+          ### Quick Start
+          1. Run \`omnirtsp\` (or double-click \`START_OMNIVIEW.bat\` / \`START_SIDEBAR.bat\` on Windows).
+          2. Open \`http://127.0.0.1:8088\` in your browser.
+          3. Default login: **\`admin\`** / **\`omniview\`** (change anytime in **Settings**).
+          EOF
           gh release create "$TAG" release-assets/* \
             --repo "${{ github.repository }}" \
-            --title "OmniView RTSP ${TAG} — Portable Pure-C NVR" \
-            --notes "## OmniView RTSP ${TAG}
-
-Portable, self-contained Pure C11 NVR & Camera Hub for **Windows** and **Linux**.
-
-### Downloads
-- **\`omnirtsp-${TAG}-windows-x64-single.exe\`** — **Single-file Windows EXE (Zero DLLs!)**: SQLite3, libcurl (S3/WebDAV/FTP/GDrive), OpenSSL (HTTPS/WSS), libssh2 (SFTP), libturbojpeg, Windows SMB2/3, Windows AppBar Desktop Dock, Autostart, and full EN/TR Web UI. Copy anywhere and run.
-- **\`omnirtsp-${TAG}-windows-x64-portable.zip\`** — **Full Windows Portable Bundle**: Everything above **plus FFmpeg** (native H.264 decoding for motion detection & JPEG snapshots), all runtime DLLs, and one-click \`START_OMNIVIEW.bat\` / \`START_SIDEBAR.bat\` / Windows Service scripts.
-- **\`omnirtsp-${TAG}-linux-x86_64-portable.tar.gz\`** — **Self-Contained Linux x86_64 Bundle**: All 6 native C libraries bundled in \`lib/\` + \`start.sh\` / \`stop.sh\` / systemd installer.
-
-### Quick Start
-1. Run \`omnirtsp\` (or double-click \`START_OMNIVIEW.bat\` / \`START_SIDEBAR.bat\` on Windows).
-2. Open \`http://127.0.0.1:8088\` in your browser.
-3. Default login: **\`admin\`** / **\`omniview\`** (change anytime in **Settings**)."
+            --title "OmniView RTSP ${TAG} - Portable Pure-C NVR" \
+            --notes-file release-notes.md
