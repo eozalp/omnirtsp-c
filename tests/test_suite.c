@@ -217,6 +217,33 @@ static void test_timeline_schedule_thermal_and_hub(void) {
                 "rtsp_manager_get_sps_pps zeroes lengths on miss");
     rtsp_manager_destroy(rmgr);
     free(rmgr);
+
+    /* 4. Permanent state: persisted manual recordings add/remove roundtrip */
+    OmniDatabase *tdb = (OmniDatabase *)calloc(1, sizeof(OmniDatabase));
+    if (tdb && db_init(tdb, "./test_persist_db")) {
+        char csv[256] = {0};
+        db_set_persisted_recording(tdb, "camA", true);
+        db_set_persisted_recording(tdb, "camB", true);
+        db_set_persisted_recording(tdb, "camA", true); /* idempotent duplicate */
+        db_get_persisted_recordings(tdb, csv, sizeof(csv));
+        ASSERT_TRUE(strcmp(csv, "camA,camB") == 0,
+                    "Persisted recordings add + deduplicate");
+        db_set_persisted_recording(tdb, "camA", false);
+        db_get_persisted_recordings(tdb, csv, sizeof(csv));
+        ASSERT_TRUE(strcmp(csv, "camB") == 0,
+                    "Persisted recordings remove single entry");
+        db_set_persisted_recording(tdb, "camB", false);
+        db_get_persisted_recordings(tdb, csv, sizeof(csv));
+        ASSERT_TRUE(csv[0] == '\0',
+                    "Persisted recordings clear all");
+        db_destroy(tdb);
+    }
+    free(tdb);
+
+    char exe_p[512] = {0};
+    omni_get_executable_path(exe_p, sizeof(exe_p));
+    ASSERT_TRUE(exe_p[0] != '\0',
+                "omni_get_executable_path returns binary path");
 }
 
 int main(void) {

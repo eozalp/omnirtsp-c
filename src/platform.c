@@ -482,6 +482,93 @@ void omni_get_default_home_dir(char *out, size_t cap) {
 #endif
 }
 
+void omni_get_executable_path(char *out, size_t cap) {
+    out[0] = '\0';
+#ifdef _WIN32
+    GetModuleFileNameA(NULL, out, (DWORD)cap);
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n > 0) out[n] = '\0';
+    else omni_strlcpy(out, "./omnirtsp", cap);
+#endif
+}
+
+bool omni_autostart_is_enabled(void) {
+#ifdef _WIN32
+    HKEY key;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+    DWORD type = 0, sz = 0;
+    bool exists = (RegQueryValueExA(key, "OmniViewRTSP", NULL, &type, NULL, &sz) == ERROR_SUCCESS);
+    RegCloseKey(key);
+    return exists;
+#elif defined(__ANDROID__)
+    char home[512], p[600];
+    omni_get_default_home_dir(home, sizeof(home));
+    snprintf(p, sizeof(p), "%s/.termux/boot/start-omniview.sh", home);
+    return omni_file_exists(p);
+#else
+    char home[512], p[600];
+    omni_get_default_home_dir(home, sizeof(home));
+    snprintf(p, sizeof(p), "%s/.config/autostart/omniview-rtsp.desktop", home);
+    return omni_file_exists(p);
+#endif
+}
+
+bool omni_autostart_set(bool enable, const char *data_dir, int port) {
+    char exe[600];
+    omni_get_executable_path(exe, sizeof(exe));
+    int p = port > 0 ? port : 8088;
+    const char *dd = (data_dir && data_dir[0]) ? data_dir : "./omniview_data";
+
+#ifdef _WIN32
+    HKEY key;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
+    bool ok = false;
+    if (enable) {
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "\"%s\" --data-dir \"%s\" --port %d", exe, dd, p);
+        ok = (RegSetValueExA(key, "OmniViewRTSP", 0, REG_SZ,
+                             (const BYTE *)cmd, (DWORD)(strlen(cmd) + 1)) == ERROR_SUCCESS);
+    } else {
+        LSTATUS rc = RegDeleteValueA(key, "OmniViewRTSP");
+        ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+    }
+    RegCloseKey(key);
+    return ok;
+#elif defined(__ANDROID__)
+    char home[512], dir[580], path[640];
+    omni_get_default_home_dir(home, sizeof(home));
+    snprintf(dir, sizeof(dir), "%s/.termux/boot", home);
+    snprintf(path, sizeof(path), "%s/start-omniview.sh", dir);
+    if (!enable) return !omni_file_exists(path) || omni_file_delete(path);
+    omni_mkdir_p(dir);
+    char script[1400];
+    snprintf(script, sizeof(script),
+             "#!/data/data/com.termux/files/usr/bin/sh\n"
+             "termux-wake-lock 2>/dev/null || true\n"
+             "nohup \"%s\" --data-dir \"%s\" --port %d >/dev/null 2>&1 &\n",
+             exe, dd, p);
+    bool ok = omni_file_write_all(path, script, strlen(script));
+    if (ok) chmod(path, 0755);
+    return ok;
+#else
+    char home[512], dir[580], path[640];
+    omni_get_default_home_dir(home, sizeof(home));
+    snprintf(dir, sizeof(dir), "%s/.config/autostart", home);
+    snprintf(path, sizeof(path), "%s/omniview-rtsp.desktop", dir);
+    if (!enable) return !omni_file_exists(path) || omni_file_delete(path);
+    omni_mkdir_p(dir);
+    char desktop[1400];
+    snprintf(desktop, sizeof(desktop),
+             "[Desktop Entry]\nType=Application\nName=OmniView RTSP NVR\n"
+             "Exec=\"%s\" --data-dir \"%s\" --port %d\nX-GNOME-Autostart-enabled=true\n",
+             exe, dd, p);
+    return omni_file_write_all(path, desktop, strlen(desktop));
+#endif
+}
+
 int omni_list_subdirs(const char *dir_path, char out_names[][256], int max_count) {
     int count = 0;
 #ifdef _WIN32

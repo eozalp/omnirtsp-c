@@ -77,6 +77,10 @@ bool db_set_hub_config(OmniDatabase *db, const RemoteHubConfig *cfg);
 void db_get_node_config(OmniDatabase *db, CameraNodeConfig *out);
 bool db_set_node_config(OmniDatabase *db, const CameraNodeConfig *cfg);
 
+/* Persisted manual recording camera IDs (auto-resume after reboot/crash) */
+void db_get_persisted_recordings(OmniDatabase *db, char *out_csv, size_t cap);
+void db_set_persisted_recording(OmniDatabase *db, const char *camera_id, bool active);
+
 /* Helpers for Hub credentials */
 void db_set_hub_password(RemoteHubConfig *hub, const char *plain_password);
 bool db_verify_hub_password(const RemoteHubConfig *hub, const char *plain_password);

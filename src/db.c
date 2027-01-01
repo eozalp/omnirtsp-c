@@ -802,3 +802,63 @@ bool db_set_node_config(OmniDatabase *db, const CameraNodeConfig *cfg) {
     omni_mutex_unlock(&db->lock);
     return true;
 }
+
+void db_get_persisted_recordings(OmniDatabase *db, char *out_csv, size_t cap) {
+    out_csv[0] = '\0';
+    omni_mutex_lock(&db->lock);
+#ifdef OMNI_HAVE_SQLITE3
+    if (db->sql) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db->sql, "SELECT v FROM kv_config WHERE k='manual_recs';", -1, &st, NULL) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char *txt = sqlite3_column_text(st, 0);
+                if (txt) omni_strlcpy(out_csv, (const char *)txt, cap);
+            }
+            sqlite3_finalize(st);
+        }
+    }
+#endif
+    omni_mutex_unlock(&db->lock);
+}
+
+void db_set_persisted_recording(OmniDatabase *db, const char *camera_id, bool active) {
+    if (!db || !camera_id || !camera_id[0]) return;
+    char cur[2048] = {0};
+    db_get_persisted_recordings(db, cur, sizeof(cur));
+
+    char next[2048] = {0};
+    bool already = false;
+    const char *p = cur;
+    while (*p) {
+        while (*p == ',') p++;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        size_t len = (size_t)(end - p);
+        if (len > 0) {
+            bool match = (len == strlen(camera_id) && memcmp(p, camera_id, len) == 0);
+            if (match) already = true;
+            if (!match || active) {
+                if (next[0]) strncat(next, ",", sizeof(next) - strlen(next) - 1);
+                strncat(next, p, len < sizeof(next) - strlen(next) - 1 ? len : sizeof(next) - strlen(next) - 1);
+            }
+        }
+        p = (*end == ',') ? (end + 1) : end;
+    }
+    if (active && !already) {
+        if (next[0]) strncat(next, ",", sizeof(next) - strlen(next) - 1);
+        strncat(next, camera_id, sizeof(next) - strlen(next) - 1);
+    }
+
+    omni_mutex_lock(&db->lock);
+#ifdef OMNI_HAVE_SQLITE3
+    if (db->sql) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db->sql, "INSERT OR REPLACE INTO kv_config(k,v) VALUES('manual_recs',?);", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, next, -1, SQLITE_TRANSIENT);
+            sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+    }
+#endif
+    omni_mutex_unlock(&db->lock);
+}

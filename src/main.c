@@ -235,6 +235,27 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     free(cams);
     recorder_start_scheduler(recorder);
 
+    /* Auto-resume persisted manual recordings from before restart/reboot */
+    char rec_csv[2048] = {0};
+    db_get_persisted_recordings(db, rec_csv, sizeof(rec_csv));
+    if (rec_csv[0]) {
+        const char *p = rec_csv;
+        while (*p) {
+            while (*p == ',' || *p == ' ') p++;
+            if (!*p) break;
+            const char *end = p;
+            while (*end && *end != ',') end++;
+            char cid[64] = {0};
+            size_t l = (size_t)(end - p);
+            if (l >= sizeof(cid)) l = sizeof(cid) - 1;
+            memcpy(cid, p, l);
+            if (cid[0] && recorder_start(recorder, cid, CLIP_TRIGGER_MANUAL, 0)) {
+                printf("[REC] Auto-resumed manual recording for camera '%s'\n", cid);
+            }
+            p = (*end == ',') ? (end + 1) : end;
+        }
+    }
+
     CameraNodeConfig ncfg;
     db_get_node_config(db, &ncfg);
     if (start_node || ncfg.role != NODE_ROLE_MASTER_NVR) {

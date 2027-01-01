@@ -76,6 +76,9 @@ char *omni_file_read_all(const char *path, size_t *out_len);
 bool omni_file_write_all(const char *path, const void *data, size_t len);
 int omni_list_subdirs(const char *dir_path, char out_names[][256], int max_count);
 void omni_get_default_home_dir(char *out, size_t cap);
+void omni_get_executable_path(char *out, size_t cap);
+bool omni_autostart_is_enabled(void);
+bool omni_autostart_set(bool enable, const char *data_dir, int port);
 
 /* System Telemetry & Network Interfaces */
 int omni_enumerate_endpoints(int hub_port, const char *external_url,

@@ -1059,10 +1059,18 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
     }
     else if (strcmp(path, "/api/node/start") == 0 && strcmp(method, "POST") == 0) {
         bool ok = srv->node ? camera_node_start(srv->node) : false;
+        if (ok) {
+            CameraNodeConfig nc; db_get_node_config(srv->db, &nc);
+            nc.role = NODE_ROLE_HYBRID_MASTER_NODE;
+            db_set_node_config(srv->db, &nc);
+        }
         send_json(&conn, 200, ok ? "{\"ok\":true}" : "{\"ok\":false}");
     }
     else if (strcmp(path, "/api/node/stop") == 0 && strcmp(method, "POST") == 0) {
         if (srv->node) camera_node_stop(srv->node);
+        CameraNodeConfig nc; db_get_node_config(srv->db, &nc);
+        nc.role = NODE_ROLE_MASTER_NVR;
+        db_set_node_config(srv->db, &nc);
         send_json(&conn, 200, "{\"ok\":true}");
     }
     else if (strcmp(path, "/api/hub") == 0 && strcmp(method, "GET") == 0) {
@@ -1073,6 +1081,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         jbuf_kv_int(&jb, "accessScope", hc.access_scope, true);
         jbuf_kv_bool(&jb, "allowRemoteControl", hc.allow_remote_control, true);
         jbuf_kv_bool(&jb, "apiKeyEnabled", hc.api_key_enabled, true);
+        jbuf_kv_bool(&jb, "autostartEnabled", omni_autostart_is_enabled(), true);
         jbuf_kv_str(&jb, "externalUrl", hc.external_url, true);
         jbuf_kv_str(&jb, "locale", hc.locale, false);
         jbuf_append_raw(&jb, "}");
@@ -1086,6 +1095,10 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         int tmp = 0; if (json_get_int(body, "accessScope", &tmp)) hc.access_scope = (HubAccessScope)tmp;
         json_get_bool(body, "allowRemoteControl", &hc.allow_remote_control);
         json_get_bool(body, "apiKeyEnabled", &hc.api_key_enabled);
+        bool autostart = false;
+        if (json_get_bool(body, "autostartEnabled", &autostart)) {
+            omni_autostart_set(autostart, srv->db->data_dir, hc.port);
+        }
         if (json_get_string(body, "newPassword", new_pass, sizeof(new_pass)) && new_pass[0]) {
             db_set_hub_password(&hc, new_pass);
         }

@@ -154,6 +154,9 @@ bool recorder_start(RecordingManager *rm, const char *camera_id,
     omni_mutex_lock(&rm->lock);
     bool ok = start_slot_locked(rm, &cam, trigger, motion_score);
     omni_mutex_unlock(&rm->lock);
+    if (ok && trigger == CLIP_TRIGGER_MANUAL) {
+        db_set_persisted_recording(rm->db, camera_id, true);
+    }
     return ok;
 }
 
@@ -171,6 +174,8 @@ bool recorder_stop(RecordingManager *rm, const char *camera_id) {
         ud = rm->on_clip_ud;
     }
     omni_mutex_unlock(&rm->lock);
+
+    db_set_persisted_recording(rm->db, camera_id, false);
 
     if (finalized) {
         db_upsert_clip(rm->db, &clip);
