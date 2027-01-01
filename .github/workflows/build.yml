@@ -1,4 +1,4 @@
-name: Build & Test (Windows + Linux)
+name: Build & Test (Self-Contained Windows + Linux)
 
 on:
   push:
@@ -16,33 +16,69 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libsqlite3-dev libcurl4-openssl-dev libssl-dev libssh2-1-dev libturbojpeg0-dev libavcodec-dev libavformat-dev libswscale-dev libavdevice-dev libavutil-dev
-      - name: Build & Run Unit Tests
+      - name: Build & Run Unit Tests (with $ORIGIN/lib RPATH)
         run: |
-          make
+          make EXTRA_LDFLAGS="-Wl,-rpath,'\$\$ORIGIN/lib'"
           make test
-      - name: Upload Linux Binary
+      - name: Package Self-Contained Linux Bundle
+        run: |
+          mkdir -p dist-linux/lib
+          cp omnirtsp start.sh stop.sh install_linux_service.sh README.md dist-linux/
+          chmod +x dist-linux/omnirtsp dist-linux/start.sh dist-linux/stop.sh dist-linux/install_linux_service.sh
+          # Bundle non-core shared libraries so it runs self-contained
+          ldd omnirtsp | awk '/=> \// {print $3}' | grep -Ev '/(libc|libm|libpthread|libdl|librt|libresolv|libgcc_s|ld-linux)\.so' | while read -r lib; do
+            cp -L "$lib" dist-linux/lib/ 2>/dev/null || true
+          done
+          ./dist-linux/omnirtsp --help
+          ls -lh dist-linux/omnirtsp
+      - name: Upload Self-Contained Linux Bundle
         uses: actions/upload-artifact@v4
         with:
-          name: omnirtsp-linux-x86_64
-          path: omnirtsp
+          name: omnirtsp-linux-x86_64-portable
+          path: dist-linux/
 
   windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-      - name: Configure & Build (MSVC CMake)
+      - name: Setup MSYS2 UCRT64 with full native C libraries
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libssh2
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-ffmpeg
+      - name: Build Full-Featured Windows Binary & Run Unit Tests
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release
-      - name: Run Unit Tests
-        run: ctest --test-dir build -C Release --output-on-failure
-      - name: Package Portable Windows Bundle
+          mingw32-make CC=gcc OS=Windows_NT
+          mingw32-make CC=gcc OS=Windows_NT test
+      - name: Package Self-Contained Portable Windows Bundle
+        run: |
+          mkdir -p dist-win
+          cp omnirtsp.exe START_OMNIVIEW.bat START_SIDEBAR.bat STOP_OMNIVIEW.bat INSTALL_WINDOWS_SERVICE.bat UNINSTALL_WINDOWS_SERVICE.bat README.md dist-win/
+          # Copy every required runtime DLL from /ucrt64/bin right next to omnirtsp.exe
+          ldd omnirtsp.exe | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | while read -r dll; do
+            cp "$dll" dist-win/
+          done
+          ls -lh dist-win/omnirtsp.exe
+          echo "Bundled DLL count: $(ls -1 dist-win/*.dll | wc -l)"
+      - name: Verify Self-Contained Execution (Zero External PATH Dependencies)
         shell: pwsh
         run: |
-          mkdir dist-win
-          Copy-Item build/Release/omnirtsp.exe dist-win/
-          Copy-Item START_OMNIVIEW.bat, START_SIDEBAR.bat, STOP_OMNIVIEW.bat, INSTALL_WINDOWS_SERVICE.bat, UNINSTALL_WINDOWS_SERVICE.bat, README.md dist-win/
-      - name: Upload Windows Portable Bundle
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          .\dist-win\omnirtsp.exe --help
+      - name: Upload Self-Contained Windows Portable Bundle
         uses: actions/upload-artifact@v4
         with:
           name: omnirtsp-windows-x64-portable

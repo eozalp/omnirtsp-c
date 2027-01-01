@@ -60,13 +60,13 @@ endif
 all: $(TARGET)
 
 $(TARGET): $(CORE_SRC) src/main.c
-	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) src/main.c $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) src/main.c $(LDFLAGS) $(EXTRA_LDFLAGS)
 
 test: $(TEST_TARGET)
 	./$(TEST_TARGET)
 
 $(TEST_TARGET): $(CORE_SRC) tests/test_suite.c
-	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) tests/test_suite.c $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) tests/test_suite.c $(LDFLAGS) $(EXTRA_LDFLAGS)
 
 clean:
 	rm -f omnirtsp omnirtsp.exe omnirtsp_tests omnirtsp_tests.exe
