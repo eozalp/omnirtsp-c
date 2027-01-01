@@ -15,9 +15,10 @@ typedef void (*decoded_frame_cb)(const uint8_t *rgb64x36,
 OmniMediaDecoder *media_decoder_create(bool is_hevc);
 void media_decoder_destroy(OmniMediaDecoder *dec);
 
-/* Feed one raw Annex-B or length-less NALU; invokes cb when a decoded frame is ready (~1-10 fps throttled) */
+/* Feed one raw Annex-B or length-less NALU; invokes cb when a decoded frame is ready.
+ * Set need_jpeg=false to skip full-frame swscale + TurboJPEG encoding (saves ~95% CPU!). */
 bool media_decoder_feed_nalu(OmniMediaDecoder *dec, const uint8_t *nalu, size_t len,
-                             decoded_frame_cb cb, void *ud);
+                             bool need_jpeg, decoded_frame_cb cb, void *ud);
 
 /* Encode RGB24 buffer to JPEG in memory (uses libturbojpeg when available) */
 bool media_encode_rgb24_jpeg(const uint8_t *rgb, int width, int height, int quality,

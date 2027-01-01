@@ -182,6 +182,22 @@ void omni_cond_wait(omni_cond_t *c, omni_mutex_t *m) {
 #endif
 }
 
+bool omni_cond_timedwait(omni_cond_t *c, omni_mutex_t *m, int timeout_ms) {
+#ifdef _WIN32
+    return SleepConditionVariableCS(c, m, (DWORD)(timeout_ms > 0 ? timeout_ms : 1)) != 0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return pthread_cond_timedwait(c, m, &ts) == 0;
+#endif
+}
+
 void omni_cond_signal(omni_cond_t *c) {
 #ifdef _WIN32
     WakeConditionVariable(c);

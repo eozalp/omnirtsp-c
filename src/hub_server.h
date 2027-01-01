@@ -17,7 +17,7 @@
 
 #define HUB_MAX_SESSIONS 64
 #define HUB_MAX_RATELIMIT 64
-#define HUB_POOL_WORKERS 16
+#define HUB_POOL_WORKERS 32
 #define HUB_POOL_QUEUE_CAP 128
 
 typedef struct {
@@ -77,6 +77,11 @@ typedef struct {
 
     HubSession sessions[HUB_MAX_SESSIONS];
     HubRateLimit ratelimits[HUB_MAX_RATELIMIT];
+
+    /* Cached network endpoints (refreshed every 30s instead of every 5s poll) */
+    NetworkEndpoint cached_eps[OMNI_MAX_ENDPOINTS];
+    int cached_eps_count;
+    int64_t cached_eps_at_ms;
 } RemoteHubServer;
 
 bool hub_parse_byte_range(const char *range_header, int64_t total_len, HttpByteRange *out);

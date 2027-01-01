@@ -57,6 +57,7 @@ void omni_mutex_unlock(omni_mutex_t *m);
 void omni_cond_init(omni_cond_t *c);
 void omni_cond_destroy(omni_cond_t *c);
 void omni_cond_wait(omni_cond_t *c, omni_mutex_t *m);
+bool omni_cond_timedwait(omni_cond_t *c, omni_mutex_t *m, int timeout_ms);
 void omni_cond_signal(omni_cond_t *c);
 void omni_cond_broadcast(omni_cond_t *c);
 bool omni_thread_create(omni_thread_t *t, omni_thread_fn fn, void *arg);

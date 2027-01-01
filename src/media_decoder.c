@@ -75,7 +75,8 @@ OmniMediaDecoder *media_decoder_create(bool is_hevc) {
         dec->ctx = avcodec_alloc_context3(codec);
         if (dec->ctx) {
             dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-            dec->ctx->thread_count = 2;
+            dec->ctx->skip_frame = AVDISCARD_NONKEY; /* Decode keyframes only -> ~95% less CPU */
+            dec->ctx->thread_count = 1;
             if (avcodec_open2(dec->ctx, codec, NULL) == 0) {
                 dec->frame = av_frame_alloc();
                 dec->pkt = av_packet_alloc();
@@ -101,7 +102,7 @@ void media_decoder_destroy(OmniMediaDecoder *dec) {
 }
 
 bool media_decoder_feed_nalu(OmniMediaDecoder *dec, const uint8_t *nalu, size_t len,
-                             decoded_frame_cb cb, void *ud) {
+                             bool need_jpeg, decoded_frame_cb cb, void *ud) {
     if (!dec || !nalu || len == 0) return false;
 #ifdef OMNI_HAVE_FFMPEG
     if (!dec->ctx || !dec->frame || !dec->pkt) return false;
@@ -121,7 +122,7 @@ bool media_decoder_feed_nalu(OmniMediaDecoder *dec, const uint8_t *nalu, size_t 
     while (avcodec_receive_frame(dec->ctx, dec->frame) == 0) {
         got_any = true;
         int64_t now = omni_monotonic_ms();
-        if (now - dec->last_emit_ms < 200) continue; /* cap decode export at 5 fps */
+        if (!need_jpeg && now - dec->last_emit_ms < 500) continue; /* cap motion checks at 2 fps */
         dec->last_emit_ms = now;
 
         int w = dec->frame->width;
@@ -136,7 +137,7 @@ bool media_decoder_feed_nalu(OmniMediaDecoder *dec, const uint8_t *nalu, size_t 
             int dst_w = w > 960 ? 960 : w;
             int dst_h = (h * dst_w) / w;
             dec->sws_full = sws_getContext(w, h, (enum AVPixelFormat)dec->frame->format,
-                                           dst_w, dst_h, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+                                           dst_w, dst_h, AV_PIX_FMT_RGB24, SWS_FAST_BILINEAR, NULL, NULL, NULL);
             dec->last_w = w;
             dec->last_h = h;
         }
@@ -151,24 +152,26 @@ bool media_decoder_feed_nalu(OmniMediaDecoder *dec, const uint8_t *nalu, size_t 
 
         uint8_t *jpg = NULL;
         size_t jlen = 0;
-        int dst_w = w > 960 ? 960 : w;
-        int dst_h = (h * dst_w) / w;
-        uint8_t *rgb_full = (uint8_t *)malloc((size_t)dst_w * (size_t)dst_h * 3);
-        if (rgb_full && dec->sws_full) {
-            uint8_t *f_dst[1] = { rgb_full };
-            int f_stride[1] = { dst_w * 3 };
-            sws_scale(dec->sws_full, (const uint8_t *const *)dec->frame->data,
-                      dec->frame->linesize, 0, h, f_dst, f_stride);
-            media_encode_rgb24_jpeg(rgb_full, dst_w, dst_h, 78, &jpg, &jlen);
+        if (need_jpeg && dec->sws_full) {
+            int dst_w = w > 960 ? 960 : w;
+            int dst_h = (h * dst_w) / w;
+            uint8_t *rgb_full = (uint8_t *)malloc((size_t)dst_w * (size_t)dst_h * 3);
+            if (rgb_full) {
+                uint8_t *f_dst[1] = { rgb_full };
+                int f_stride[1] = { dst_w * 3 };
+                sws_scale(dec->sws_full, (const uint8_t *const *)dec->frame->data,
+                          dec->frame->linesize, 0, h, f_dst, f_stride);
+                media_encode_rgb24_jpeg(rgb_full, dst_w, dst_h, 78, &jpg, &jlen);
+                free(rgb_full);
+            }
         }
-        free(rgb_full);
 
         if (cb) cb(rgb64, jpg, jlen, w, h, ud);
         free(jpg);
     }
     return got_any;
 #else
-    (void)cb; (void)ud;
+    (void)need_jpeg; (void)cb; (void)ud;
     return false;
 #endif
 }

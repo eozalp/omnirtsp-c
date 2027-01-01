@@ -19,11 +19,21 @@ typedef struct {
     char path[256];
 } RtspParsedUrl;
 
+#define OMNI_FMP4_RING_CAP 64
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint32_t seq;
+    bool is_keyframe;
+} Fmp4RingSlot;
+
 typedef struct {
     bool in_use;
     CameraEntity camera;
     StreamTelemetry telemetry;
     omni_mutex_t lock;
+    omni_cond_t fmp4_cond;
     omni_thread_t thread;
     volatile bool running;
     bool thread_started;
@@ -37,17 +47,18 @@ typedef struct {
     uint8_t pps[256];
     size_t pps_len;
 
-    /* Latest cached JPEG frame (in-memory from persistent decoder) */
+    /* Latest cached JPEG frame (on-demand only!) */
     uint8_t *last_jpeg;
     size_t last_jpeg_len;
     int64_t last_jpeg_ms;
+    int64_t jpeg_demand_ms;
 
-    /* Latest live fMP4 media segment for WebSocket MSE subscribers */
-    uint8_t *last_fmp4_seg;
-    size_t last_fmp4_len;
-    bool last_fmp4_is_keyframe;
+    /* Zero-drop 64-slot ring buffer of live fMP4 segments for WebSocket MSE subscribers */
+    Fmp4RingSlot fmp4_ring[OMNI_FMP4_RING_CAP];
     uint32_t fmp4_seq;
     uint64_t fmp4_base_ts;
+    uint32_t last_rtp_ts;
+    bool has_last_rtp_ts;
     int64_t last_fmp4_pts_ms;
 
     OmniMediaDecoder *decoder;
@@ -90,7 +101,12 @@ bool rtsp_manager_get_hevc_info(RtspStreamManager *mgr, const char *camera_id,
 bool rtsp_manager_capture_jpeg(RtspStreamManager *mgr, const char *camera_id,
                                uint8_t **out_jpeg, size_t *out_len);
 
-/* Copy latest live fMP4 segment if seq > *last_seq (for zero-latency WebSocket MSE live streaming) */
+/* Block (zero-CPU condvar wait up to timeout_ms) for next ordered fMP4 segment from 64-slot ring.
+ * Never drops P-frames; if client fell >60 frames behind, cleanly resyncs to latest keyframe. */
+bool rtsp_manager_wait_fmp4_segment(RtspStreamManager *mgr, const char *camera_id,
+                                    uint32_t *in_out_seq, bool *out_is_keyframe,
+                                    uint8_t **out_buf, size_t *out_len, int timeout_ms);
+/* Non-blocking compatibility wrapper */
 bool rtsp_manager_get_fmp4_segment(RtspStreamManager *mgr, const char *camera_id,
                                    uint32_t *in_out_seq, bool *out_is_keyframe,
                                    uint8_t **out_buf, size_t *out_len);

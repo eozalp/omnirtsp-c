@@ -29,6 +29,12 @@ typedef struct {
     RECT btn_minus;
     RECT btn_plus;
     RECT btn_close;
+    int last_b_x;
+    int last_b_y;
+    int last_b_w;
+    int last_b_h;
+    bool last_b_top;
+    bool browser_styled;
 } WinDockState;
 
 static bool edge_is_horiz(int edge) { return edge == 2 || edge == 3; }
@@ -76,8 +82,9 @@ static void launch_win_browser_sidebar(DesktopDock *dock, RECT content_rc) {
     ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
 }
 
-static void win_dock_position_browser(WinDockState *st) {
+static void win_dock_position_browser(WinDockState *st, bool force) {
     if (!st->browser_hwnd || !IsWindow(st->browser_hwnd)) {
+        st->browser_styled = false;
         HWND found = NULL;
         EnumWindows(enum_browser_proc, (LPARAM)&found);
         if (found && found != st->hwnd) {
@@ -90,6 +97,8 @@ static void win_dock_position_browser(WinDockState *st) {
             LONG ex = GetWindowLongA(found, GWL_EXSTYLE);
             ex |= WS_EX_TOOLWINDOW;
             SetWindowLongA(found, GWL_EXSTYLE, ex);
+            st->browser_styled = true;
+            force = true;
         }
     }
     if (!st->browser_hwnd || !IsWindow(st->browser_hwnd)) return;
@@ -116,9 +125,23 @@ static void win_dock_position_browser(WinDockState *st) {
     int h = bottom - top;
     if (w < 80 || h < 80) return;
 
-    HWND insert_after = st->dock->cfg.always_on_top ? HWND_TOPMOST : HWND_TOP;
-    SetWindowPos(st->browser_hwnd, insert_after, left, top, w, h,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    bool topmost = st->dock->cfg.always_on_top;
+    /* CRITICAL PERF FIX: Do NOT call SetWindowPos/SWP_FRAMECHANGED when nothing moved! */
+    if (!force &&
+        br.left == left && br.top == top &&
+        (br.right - br.left) == w && (br.bottom - br.top) == h &&
+        st->last_b_x == left && st->last_b_y == top &&
+        st->last_b_w == w && st->last_b_h == h &&
+        st->last_b_top == topmost) {
+        return;
+    }
+
+    st->last_b_x = left; st->last_b_y = top;
+    st->last_b_w = w; st->last_b_h = h;
+    st->last_b_top = topmost;
+    HWND insert_after = topmost ? HWND_TOPMOST : HWND_TOP;
+    UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (force ? SWP_FRAMECHANGED : 0);
+    SetWindowPos(st->browser_hwnd, insert_after, left, top, w, h, flags);
 }
 
 static void win_dock_apply_layout(WinDockState *st) {
@@ -215,7 +238,7 @@ static void win_dock_apply_layout(WinDockState *st) {
                  target.right - target.left, target.bottom - target.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(st->hwnd, NULL, TRUE);
-    win_dock_position_browser(st);
+    win_dock_position_browser(st, true);
 }
 
 static void win_dock_save_cfg(WinDockState *st) {
@@ -270,7 +293,7 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         return 0;
 
     case WM_TIMER:
-        if (wp == DOCK_TIMER_ID) win_dock_position_browser(st);
+        if (wp == DOCK_TIMER_ID) win_dock_position_browser(st, false);
         return 0;
 
     case WM_SETCURSOR: {
@@ -574,7 +597,7 @@ static void *win_dock_thread(void *arg) {
     RECT wr; GetWindowRect(hwnd, &wr);
     wr.top += DOCK_HDR_H;
     launch_win_browser_sidebar(dock, wr);
-    SetTimer(hwnd, DOCK_TIMER_ID, 180, NULL);
+    SetTimer(hwnd, DOCK_TIMER_ID, 600, NULL);
 
     MSG m;
     while (GetMessageA(&m, NULL, 0, 0) > 0) {
