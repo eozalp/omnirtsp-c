@@ -70,6 +70,7 @@ typedef struct {
     uint32_t fmp4_seq;
     uint64_t fmp4_base_ts;
     uint32_t last_rtp_ts;
+    uint32_t last_good_dur_ts;
     bool has_last_rtp_ts;
     int64_t last_fmp4_pts_ms;
 
@@ -123,6 +124,12 @@ bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
                                  uint32_t *in_out_seq, bool *out_is_keyframe,
                                  uint8_t **io_buf, size_t *io_cap, size_t headroom,
                                  size_t *out_len, int timeout_ms);
+/* Fast O(1) slot lookup + lock-free-of-mgr-lock per-camera WebSocket wait (scales cleanly to N cameras!) */
+int rtsp_manager_find_slot(RtspStreamManager *mgr, const char *camera_id);
+bool rtsp_manager_wait_fmp4_slot_ws_into(RtspStreamManager *mgr, int slot_idx, const char *camera_id,
+                                         uint32_t *in_out_seq, bool *out_is_keyframe,
+                                         uint8_t **io_buf, size_t *io_cap,
+                                         size_t *out_len, int timeout_ms);
 /* Pre-framed WebSocket variant: copies ready-to-send RFC 6455 binary frame directly into io_buf */
 bool rtsp_manager_wait_fmp4_ws_into(RtspStreamManager *mgr, const char *camera_id,
                                     uint32_t *in_out_seq, bool *out_is_keyframe,

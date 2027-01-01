@@ -86,6 +86,7 @@ static bool start_slot_locked(RecordingManager *rm, const CameraEntity *cam,
     }
 
     slot->active = true;
+    rm->active_count++;
     return true;
 }
 
@@ -128,6 +129,7 @@ static bool finalize_slot_locked(RecordingManager *rm, ActiveRecording *slot,
     }
 
     slot->active = false;
+    if (rm->active_count > 0) rm->active_count--;
     if (out_clip) *out_clip = clip;
     return true;
 }
@@ -208,6 +210,8 @@ int recorder_active_count(RecordingManager *rm) {
 
 void recorder_on_nalu(RecordingManager *rm, const char *camera_id,
                       const uint8_t *nalu, size_t len, int64_t pts_ms) {
+    /* Lock-free fast path: 0 mutex acquisitions across all cameras when nothing is recording! */
+    if (rm->active_count == 0) return;
     omni_mutex_lock(&rm->lock);
     ActiveRecording *slot = find_slot_locked(rm, camera_id);
     if (slot) {

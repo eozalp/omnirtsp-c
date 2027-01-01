@@ -317,15 +317,21 @@ static void emit_nalu(RtspCameraStream *st, const uint8_t *nalu, size_t len,
     }
 
     if (is_vcl) {
-        /* Build live single-frame fMP4 media segment using exact 90kHz RTP timestamp */
-        uint32_t dur_ts = 3600;
+        /* Build live single-frame fMP4 media segment using exact 90kHz RTP timestamp.
+         * Handle multi-slice frames (d == 0 -> 1 tick instead of 40ms slow-motion!) */
         omni_mutex_lock(&st->lock);
+        uint32_t dur_ts = st->last_good_dur_ts ? st->last_good_dur_ts : 3000;
         if (has_rtp_ts && st->has_last_rtp_ts) {
             uint32_t d = rtp_ts - st->last_rtp_ts; /* unsigned wrap-safe delta */
-            if (d >= 450 && d <= 180000) dur_ts = d;
+            if (d == 0) {
+                dur_ts = 1; /* Additional slice of the same video frame */
+            } else if (d >= 450 && d <= 180000) {
+                dur_ts = d;
+                st->last_good_dur_ts = d;
+            }
         } else if (st->last_fmp4_pts_ms > 0 && pts_ms > st->last_fmp4_pts_ms) {
             int64_t d = pts_ms - st->last_fmp4_pts_ms;
-            if (d > 5 && d < 2000) dur_ts = (uint32_t)(d * 90);
+            if (d > 5 && d < 2000) { dur_ts = (uint32_t)(d * 90); st->last_good_dur_ts = dur_ts; }
         }
         if (has_rtp_ts) { st->last_rtp_ts = rtp_ts; st->has_last_rtp_ts = true; }
         st->last_fmp4_pts_ms = pts_ms;
@@ -375,8 +381,8 @@ static void emit_nalu(RtspCameraStream *st, const uint8_t *nalu, size_t len,
         }
     }
 
-    /* Demand-driven decode: 0% CPU when motion detection is off and no JPEG was requested! */
-    if (st->decoder) {
+    /* Demand-driven decode (SPS/PPS/VPS/Keyframes ONLY -> skips 95% of P-frames before malloc/avcodec!) */
+    if (st->decoder && (!is_vcl || is_key)) {
         bool need_jpeg = (omni_monotonic_ms() - st->jpeg_demand_ms) < 5000;
         if (st->camera.is_motion_detection_enabled || need_jpeg) {
             media_decoder_feed_nalu(st->decoder, nalu, len, need_jpeg, on_frame_decoded, st);
@@ -952,7 +958,7 @@ void rtsp_manager_sync_camera(RtspStreamManager *mgr, const CameraEntity *cam) {
         found->fmp4_stage_buf = NULL;
         found->fmp4_stage_cap = 0;
         found->fmp4_seq = 0; found->fmp4_base_ts = 0;
-        found->has_last_rtp_ts = false; found->last_fmp4_pts_ms = 0;
+        found->has_last_rtp_ts = false; found->last_good_dur_ts = 0; found->last_fmp4_pts_ms = 0;
         memset(&found->telemetry, 0, sizeof(found->telemetry));
         found->in_use = true;
         omni_mutex_unlock(&found->lock);
@@ -976,7 +982,7 @@ void rtsp_manager_sync_camera(RtspStreamManager *mgr, const CameraEntity *cam) {
             omni_mutex_lock(&found->lock);
             found->is_hevc = false;
             found->vps_len = 0; found->sps_len = 0; found->pps_len = 0;
-            found->has_last_rtp_ts = false; found->last_fmp4_pts_ms = 0;
+            found->has_last_rtp_ts = false; found->last_good_dur_ts = 0; found->last_fmp4_pts_ms = 0;
             memset(&found->telemetry, 0, sizeof(found->telemetry));
             omni_mutex_unlock(&found->lock);
         }
@@ -1179,32 +1185,40 @@ bool rtsp_manager_capture_jpeg(RtspStreamManager *mgr, const char *camera_id,
     return false;
 }
 
-static bool rtsp_wait_fmp4_common(RtspStreamManager *mgr, const char *camera_id,
+int rtsp_manager_find_slot(RtspStreamManager *mgr, const char *camera_id) {
+    if (!mgr || !camera_id || !camera_id[0]) return -1;
+    int idx = -1;
+    omni_mutex_lock(&mgr->lock);
+    for (int i = 0; i < OMNI_MAX_CAMERAS; i++) {
+        if (mgr->streams[i].in_use && strcmp(mgr->streams[i].camera.id, camera_id) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    omni_mutex_unlock(&mgr->lock);
+    return idx;
+}
+
+static bool rtsp_wait_fmp4_stream(RtspCameraStream *st, const char *camera_id,
                                   uint32_t *in_out_seq, bool *out_is_keyframe,
                                   uint8_t **io_buf, size_t *io_cap, size_t headroom,
                                   bool preframed_ws, size_t *out_len, int timeout_ms) {
     *out_len = 0;
     if (out_is_keyframe) *out_is_keyframe = false;
-
-    omni_mutex_lock(&mgr->lock);
-    RtspCameraStream *st = NULL;
-    for (int i = 0; i < OMNI_MAX_CAMERAS; i++) {
-        if (mgr->streams[i].in_use && strcmp(mgr->streams[i].camera.id, camera_id) == 0) {
-            st = &mgr->streams[i];
-            break;
-        }
-    }
-    if (!st) { omni_mutex_unlock(&mgr->lock); return false; }
+    if (!st) return false;
 
     omni_mutex_lock(&st->lock);
-    omni_mutex_unlock(&mgr->lock);
+    if (!st->in_use || (camera_id && strcmp(st->camera.id, camera_id) != 0)) {
+        omni_mutex_unlock(&st->lock);
+        return false;
+    }
 
     if (st->in_use && st->running && st->fmp4_seq <= *in_out_seq && timeout_ms > 0) {
         omni_cond_timedwait(&st->fmp4_cond, &st->lock, timeout_ms);
     }
 
     bool ok = false;
-    if (st->in_use && st->fmp4_seq > *in_out_seq) {
+    if (st->in_use && (!camera_id || strcmp(st->camera.id, camera_id) == 0) && st->fmp4_seq > *in_out_seq) {
         uint32_t want = 0;
         if (*in_out_seq == 0 || (st->fmp4_seq - *in_out_seq) >= (OMNI_FMP4_RING_CAP - 2)) {
             uint32_t oldest = (st->fmp4_seq >= OMNI_FMP4_RING_CAP) ? (st->fmp4_seq - OMNI_FMP4_RING_CAP + 1) : 1;
@@ -1240,6 +1254,26 @@ static bool rtsp_wait_fmp4_common(RtspStreamManager *mgr, const char *camera_id,
     }
     omni_mutex_unlock(&st->lock);
     return ok;
+}
+
+bool rtsp_manager_wait_fmp4_slot_ws_into(RtspStreamManager *mgr, int slot_idx, const char *camera_id,
+                                         uint32_t *in_out_seq, bool *out_is_keyframe,
+                                         uint8_t **io_buf, size_t *io_cap,
+                                         size_t *out_len, int timeout_ms) {
+    if (!mgr || slot_idx < 0 || slot_idx >= OMNI_MAX_CAMERAS) { *out_len = 0; return false; }
+    /* ZERO global mgr->lock contention: locks ONLY this camera's own mutex! */
+    return rtsp_wait_fmp4_stream(&mgr->streams[slot_idx], camera_id, in_out_seq, out_is_keyframe,
+                                 io_buf, io_cap, 0, true, out_len, timeout_ms);
+}
+
+static bool rtsp_wait_fmp4_common(RtspStreamManager *mgr, const char *camera_id,
+                                  uint32_t *in_out_seq, bool *out_is_keyframe,
+                                  uint8_t **io_buf, size_t *io_cap, size_t headroom,
+                                  bool preframed_ws, size_t *out_len, int timeout_ms) {
+    int idx = rtsp_manager_find_slot(mgr, camera_id);
+    if (idx < 0) { *out_len = 0; return false; }
+    return rtsp_wait_fmp4_stream(&mgr->streams[idx], camera_id, in_out_seq, out_is_keyframe,
+                                 io_buf, io_cap, headroom, preframed_ws, out_len, timeout_ms);
 }
 
 bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,

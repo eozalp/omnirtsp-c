@@ -337,26 +337,33 @@ static void *detached_stream_worker(void *arg) {
                 ok = ws_send_binary(&conn, init_seg, init_len);
                 free(init_seg);
             }
+            omni_socket_tune_low_latency(conn.sock, 0, 524288);
+            int cam_slot = rtsp_manager_find_slot(srv->rtsp, da->cam_id);
             uint32_t last_seq = 0;
             bool got_keyframe = false;
             int64_t wait_start = omni_monotonic_ms();
             int idle_secs = 0;
             int frame_tick = 0;
-            /* Single reusable TX buffer receiving pre-framed RFC 6455 packets -> 0 malloc/free & 1 send() per frame! */
+            /* Single reusable TX buffer receiving pre-framed RFC 6455 packets -> 0 malloc/free, 0 global lock, 1 send()! */
             uint8_t *tx_buf = NULL;
             size_t tx_cap = 0;
             while (ok && srv->running) {
                 if ((frame_tick++ & 15) == 0 && !ws_drain_client_frames(&conn)) break;
+                if (cam_slot < 0) cam_slot = rtsp_manager_find_slot(srv->rtsp, da->cam_id);
                 size_t ws_len = 0; bool is_key = false;
-                if (rtsp_manager_wait_fmp4_ws_into(srv->rtsp, da->cam_id, &last_seq,
-                                                   &is_key, &tx_buf, &tx_cap, &ws_len, 1000)) {
-                    if (!got_keyframe && !is_key && (omni_monotonic_ms() - wait_start) < 2500) {
+                bool got = (cam_slot >= 0)
+                    ? rtsp_manager_wait_fmp4_slot_ws_into(srv->rtsp, cam_slot, da->cam_id, &last_seq,
+                                                          &is_key, &tx_buf, &tx_cap, &ws_len, 1000)
+                    : false;
+                if (got) {
+                    if (!got_keyframe && !is_key && (omni_monotonic_ms() - wait_start) < 6000) {
                         continue;
                     }
                     got_keyframe = true;
                     ok = conn_send_all(&conn, tx_buf, ws_len) >= 0;
                     idle_secs = 0;
                 } else {
+                    cam_slot = rtsp_manager_find_slot(srv->rtsp, da->cam_id);
                     if (!ws_drain_client_frames(&conn)) break;
                     if (++idle_secs >= 15) {
                         uint8_t ping[2] = { 0x89, 0x00 };
@@ -719,7 +726,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
     else if (strcmp(path, "/api/cameras") == 0 && strcmp(method, "POST") == 0) {
         CameraEntity cam;
         memset(&cam, 0, sizeof(cam));
-        cam.is_enabled = true; cam.is_motion_detection_enabled = true;
+        cam.is_enabled = true; cam.is_motion_detection_enabled = false;
         cam.motion_sensitivity = 65; cam.motion_cooldown_seconds = 10;
         cam.onvif_port = 80; cam.node_control_port = 8555;
         cam.transport = RTSP_TRANSPORT_AUTO;
