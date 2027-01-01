@@ -300,12 +300,17 @@ static void *detached_stream_worker(void *arg) {
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             "Sec-WebSocket-Accept: %s\r\n\r\n", accept_b64);
         if (conn_send_all(&conn, resp, strlen(resp)) >= 0) {
-            uint8_t sps[256], pps[256];
-            size_t slen = sizeof(sps), plen = sizeof(pps);
+            bool is_hevc = false;
+            uint8_t vps[256], sps[256], pps[256];
+            size_t vlen = sizeof(vps), slen = sizeof(sps), plen = sizeof(pps);
+            rtsp_manager_get_hevc_info(srv->rtsp, da->cam_id, &is_hevc, vps, &vlen);
             rtsp_manager_get_sps_pps(srv->rtsp, da->cam_id, sps, &slen, pps, &plen);
             size_t init_len = 0;
-            uint8_t *init_seg = fmp4_build_init_segment(1280, 720, slen ? sps : NULL, slen,
-                                                        plen ? pps : NULL, plen, &init_len);
+            uint8_t *init_seg = is_hevc
+                ? fmp4_build_init_segment_hevc(1280, 720, vlen ? vps : NULL, vlen,
+                                               slen ? sps : NULL, slen, plen ? pps : NULL, plen, &init_len)
+                : fmp4_build_init_segment(1280, 720, slen ? sps : NULL, slen,
+                                          plen ? pps : NULL, plen, &init_len);
             bool ok = true;
             if (init_seg) {
                 ok = ws_send_binary(&conn, init_seg, init_len);
@@ -383,24 +388,31 @@ static bool spawn_detached_stream(RemoteHubServer *srv, HubConn *c, const char *
     return false;
 }
 
-static void stream_clip_file(HubConn *c, const char *file_path, const char *range_hdr, bool head_only) {
+static void stream_clip_file(HubConn *c, const char *file_path, const char *range_hdr,
+                             bool head_only, bool as_download, const char *dl_name) {
     int64_t fsize = omni_file_size(file_path);
     if (fsize <= 0) { send_json(c, 404, "{\"error\":\"Clip file not found\"}"); return; }
     HttpByteRange r;
-    bool partial = hub_parse_byte_range(range_hdr, fsize, &r);
+    bool partial = (!as_download) && hub_parse_byte_range(range_hdr, fsize, &r);
     int64_t start = partial ? r.start : 0;
     int64_t end = partial ? r.end : (fsize - 1);
     int64_t clen = end - start + 1;
 
-    char hdr[512];
+    char disp[160] = {0};
+    if (as_download) {
+        snprintf(disp, sizeof(disp), "Content-Disposition: attachment; filename=\"%s.mp4\"\r\n",
+                 (dl_name && dl_name[0]) ? dl_name : "omniview_clip");
+    }
+
+    char hdr[640];
     int hlen = partial
         ? snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n"
             "Content-Range: bytes %lld-%lld/%lld\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
             (long long)start, (long long)end, (long long)fsize, (long long)clen)
         : snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n"
-            "Content-Length: %lld\r\nConnection: close\r\n\r\n", (long long)clen);
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n%s"
+            "Content-Length: %lld\r\nConnection: close\r\n\r\n", disp, (long long)clen);
     conn_send_all(c, hdr, (size_t)hlen);
     if (head_only) return;
 
@@ -624,9 +636,13 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             jbuf_kv_int(&jb, "bitrateKbps", tel.bitrate_kbps, true);
             jbuf_kv_str(&jb, "resolution", tel.resolution, true);
             jbuf_kv_str(&jb, "codec", tel.codec[0] ? tel.codec : "H.264", true);
+            bool is_hevc = false;
+            rtsp_manager_get_hevc_info(srv->rtsp, cams[i].id, &is_hevc, NULL, NULL);
             uint8_t sps_p[16]; size_t sps_plen = sizeof(sps_p);
             char avc_prof[24] = "avc1.42c01f";
-            if (rtsp_manager_get_sps_pps(srv->rtsp, cams[i].id, sps_p, &sps_plen, NULL, NULL) && sps_plen >= 4) {
+            if (is_hevc) {
+                omni_strlcpy(avc_prof, "hvc1.1.6.L93.B0", sizeof(avc_prof));
+            } else if (rtsp_manager_get_sps_pps(srv->rtsp, cams[i].id, sps_p, &sps_plen, NULL, NULL) && sps_plen >= 4) {
                 snprintf(avc_prof, sizeof(avc_prof), "avc1.%02x%02x%02x", sps_p[1], sps_p[2], sps_p[3]);
             }
             jbuf_kv_str(&jb, "codecProfile", avc_prof, true);
@@ -819,7 +835,8 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         if (!db_get_clip(srv->db, clip_id, &clip)) send_json(&conn, 404, "{\"error\":\"Clip not found\"}");
         else if (slash && strcmp(slash, "/stream") == 0) {
             char range[128] = {0}; extract_header(req, "Range", range, sizeof(range));
-            stream_clip_file(&conn, clip.file_path, range, strcmp(method, "HEAD") == 0);
+            bool dl = strstr(raw_path, "download=1") != NULL;
+            stream_clip_file(&conn, clip.file_path, range, strcmp(method, "HEAD") == 0, dl, clip.id);
         } else if (slash && strcmp(slash, "/upload") == 0 && strcmp(method, "POST") == 0) {
             clip.cloud_sync_status = CLOUD_SYNC_PENDING_UPLOAD;
             db_upsert_clip(srv->db, &clip);
@@ -1119,6 +1136,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         jbuf_kv_int(&jb, "widthPx", dc.width_px, true);
         jbuf_kv_bool(&jb, "alwaysOnTop", dc.always_on_top, true);
         jbuf_kv_bool(&jb, "reserveWorkarea", dc.reserve_workarea, true);
+        jbuf_kv_int(&jb, "monitorIndex", dc.monitor_index, true);
         jbuf_kv_str(&jb, "platformNote", desktop_dock_platform_note(), false);
         jbuf_append_raw(&jb, "}");
         send_json(&conn, 200, jb.data); jbuf_free(&jb);
@@ -1130,6 +1148,8 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         json_get_int(body, "widthPx", &dc.width_px);
         json_get_bool(body, "alwaysOnTop", &dc.always_on_top);
         json_get_bool(body, "reserveWorkarea", &dc.reserve_workarea);
+        json_get_int(body, "monitorIndex", &dc.monitor_index);
+        if (dc.monitor_index < 0 || dc.monitor_index > 7) dc.monitor_index = 0;
         if (dc.edge < 0 || dc.edge > 3) dc.edge = 0;
         if (dc.width_px < 140) dc.width_px = 140;
         if (dc.width_px > 800) dc.width_px = 800;
@@ -1144,6 +1164,25 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         jbuf_kv_str(&jb, "platformNote", desktop_dock_platform_note(), false);
         jbuf_append_raw(&jb, "}");
         send_json(&conn, 200, jb.data); jbuf_free(&jb);
+    }
+    else if (strcmp(path, "/api/shop-mode") == 0 && strcmp(method, "POST") == 0) {
+        /* 1-click Shop Mode: 7-day rolling retention, 5-min chunks, continuous recording on all cameras */
+        CloudConfigEntity cc; db_get_cloud_config(srv->db, &cc);
+        cc.chunk_duration_hours = 0; cc.chunk_duration_minutes = 5;
+        cc.retention_enabled = true; cc.retention_days = 7; cc.retention_hours = 0; cc.retention_minutes = 0;
+        cc.min_free_space_mb = 1024;
+        db_set_cloud_config(srv->db, &cc);
+        CameraEntity cams[OMNI_MAX_CAMERAS];
+        int cn = db_get_cameras(srv->db, cams, OMNI_MAX_CAMERAS);
+        int started = 0;
+        for (int i = 0; i < cn; i++) {
+            if (cams[i].is_enabled && !recorder_is_recording(srv->recorder, cams[i].id)) {
+                if (recorder_start(srv->recorder, cams[i].id, CLIP_TRIGGER_MANUAL, 0)) started++;
+            }
+        }
+        char out[128];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"started\":%d,\"total\":%d}", started, cn);
+        send_json(&conn, 200, out);
     }
     else if (strcmp(path, "/api/shutdown") == 0 && strcmp(method, "POST") == 0) {
         send_json(&conn, 200, "{\"ok\":true,\"message\":\"Flushing fMP4 writers and shutting down...\"}");

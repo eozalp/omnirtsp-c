@@ -237,14 +237,30 @@ static void test_timeline_schedule_thermal_and_hub(void) {
         ASSERT_TRUE(csv[0] == '\0',
                     "Persisted recordings clear all");
 
-        DesktopDockConfig dcfg = { true, 1, 440, true, true }, dout;
+        DesktopDockConfig dcfg = { true, 1, 440, true, true, 1 }, dout;
         db_set_dock_config(tdb, &dcfg);
         db_get_dock_config(tdb, &dout);
-        ASSERT_TRUE(dout.enabled && dout.edge == 1 && dout.width_px == 440 && dout.reserve_workarea,
+        ASSERT_TRUE(dout.enabled && dout.edge == 1 && dout.width_px == 440 && dout.reserve_workarea && dout.monitor_index == 1,
                     "DesktopDockConfig SQLite3 persistence roundtrip");
         db_destroy(tdb);
     }
     free(tdb);
+
+    /* 5. H.265 (HEVC) fMP4 init segment generation (hvc1 + hvcC + mvex) */
+    const uint8_t fake_vps[4] = { 0x40, 0x01, 0x0C, 0x01 };
+    const uint8_t fake_sps[4] = { 0x42, 0x01, 0x01, 0x01 };
+    const uint8_t fake_pps[4] = { 0x44, 0x01, 0xC0, 0x73 };
+    size_t hevc_len = 0;
+    uint8_t *hevc_init = fmp4_build_init_segment_hevc(1920, 1080, fake_vps, 4, fake_sps, 4, fake_pps, 4, &hevc_len);
+    bool has_hvc1 = false, has_hvcc = false;
+    if (hevc_init && hevc_len > 100) {
+        for (size_t i = 0; i + 4 <= hevc_len; i++) {
+            if (memcmp(hevc_init + i, "hvc1", 4) == 0) has_hvc1 = true;
+            if (memcmp(hevc_init + i, "hvcC", 4) == 0) has_hvcc = true;
+        }
+    }
+    free(hevc_init);
+    ASSERT_TRUE(has_hvc1 && has_hvcc, "H.265 HEVC fMP4 init segment contains hvc1 + hvcC");
 
     char exe_p[512] = {0};
     omni_get_executable_path(exe_p, sizeof(exe_p));

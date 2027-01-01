@@ -289,6 +289,7 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     hub_server_init(hub, db, rtsp, recorder, motion, node, uqueue);
     desktop_dock_init(dock, db, hcfg.port);
     hub->dock = dock;
+    desktop_tray_start(dock, &hub->shutdown_requested);
     if (tls_cert && tls_key) {
         if (hub_server_enable_tls(hub, tls_cert, tls_key)) printf("[TLS] HTTPS/WSS enabled\n");
         else fprintf(stderr, "[TLS] Failed to load %s / %s\n", tls_cert, tls_key);

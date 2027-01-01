@@ -16,12 +16,18 @@ typedef struct {
     bool thread_started;
     void *hwnd;
     void *browser_hwnd;
+    omni_thread_t tray_thread;
+    bool tray_started;
+    void *tray_hwnd;
+    volatile bool *shutdown_flag;
 #else
     int child_pid;
 #endif
 } DesktopDock;
 
 void desktop_dock_init(DesktopDock *dock, OmniDatabase *db, int hub_port);
+void desktop_tray_start(DesktopDock *dock, volatile bool *shutdown_flag);
+void desktop_tray_stop(DesktopDock *dock);
 bool desktop_dock_is_supported(void);
 const char *desktop_dock_platform_note(void);
 bool desktop_dock_start(DesktopDock *dock, const DesktopDockConfig *cfg);

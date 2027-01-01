@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define OMNIRTSP_VERSION "1.0.0"
+#define OMNIRTSP_VERSION "1.1.0"
 #define OMNI_MAX_CAMERAS 64
 #define OMNI_MAX_CLIPS 2048
 #define OMNI_MAX_ALERTS 512
@@ -305,10 +305,11 @@ typedef struct {
 
 typedef struct {
     bool enabled;
-    int edge;                  /* 0 = RIGHT, 1 = LEFT */
-    int width_px;              /* 260..800, default 380 */
+    int edge;                  /* 0 = RIGHT, 1 = LEFT, 2 = TOP, 3 = BOTTOM */
+    int width_px;              /* 140..800, default 380 */
     bool always_on_top;        /* default true */
     bool reserve_workarea;     /* true = push other desktop windows aside (AppBar/Strut) */
+    int monitor_index;         /* 0 = Primary / Monitor 1, 1 = Monitor 2, etc. */
 } DesktopDockConfig;
 
 typedef struct {

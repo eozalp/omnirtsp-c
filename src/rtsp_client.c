@@ -171,8 +171,28 @@ static void parse_sdp_info(const char *sdp, RtspCameraStream *st, char *track_ct
                 omni_mutex_unlock(&st->lock);
             } else if (omni_strcasestr(line, "H265") || omni_strcasestr(line, "HEVC")) {
                 omni_mutex_lock(&st->lock);
+                st->is_hevc = true;
                 omni_strlcpy(st->telemetry.codec, "H.265", sizeof(st->telemetry.codec));
                 omni_mutex_unlock(&st->lock);
+            }
+            /* HEVC SDP parameter sets: sprop-vps=, sprop-sps=, sprop-pps= */
+            const char *sv = omni_strcasestr(line, "sprop-vps=");
+            if (sv) {
+                sv += 10; const char *e = strpbrk(sv, "; \r\n"); char b64[256] = {0};
+                size_t l = e ? (size_t)(e - sv) : strlen(sv); if (l < sizeof(b64)) memcpy(b64, sv, l);
+                omni_mutex_lock(&st->lock); st->vps_len = omni_base64_decode(b64, st->vps, sizeof(st->vps)); omni_mutex_unlock(&st->lock);
+            }
+            const char *ss = omni_strcasestr(line, "sprop-sps=");
+            if (ss) {
+                ss += 10; const char *e = strpbrk(ss, "; \r\n"); char b64[256] = {0};
+                size_t l = e ? (size_t)(e - ss) : strlen(ss); if (l < sizeof(b64)) memcpy(b64, ss, l);
+                omni_mutex_lock(&st->lock); st->sps_len = omni_base64_decode(b64, st->sps, sizeof(st->sps)); omni_mutex_unlock(&st->lock);
+            }
+            const char *sp2 = omni_strcasestr(line, "sprop-pps=");
+            if (sp2) {
+                sp2 += 10; const char *e = strpbrk(sp2, "; \r\n"); char b64[256] = {0};
+                size_t l = e ? (size_t)(e - sp2) : strlen(sp2); if (l < sizeof(b64)) memcpy(b64, sp2, l);
+                omni_mutex_lock(&st->lock); st->pps_len = omni_base64_decode(b64, st->pps, sizeof(st->pps)); omni_mutex_unlock(&st->lock);
             }
             if (strncmp(line, "a=framesize:", 12) == 0) {
                 const char *sp = strchr(line + 12, ' ');
@@ -232,18 +252,32 @@ static void on_frame_decoded(const uint8_t *rgb64, const uint8_t *jpg, size_t jl
 
 static void emit_nalu(RtspCameraStream *st, const uint8_t *nalu, size_t len, int64_t pts_ms) {
     if (len == 0) return;
-    uint8_t ntype = nalu[0] & 0x1F;
-    if (ntype == 7 && len <= sizeof(st->sps)) {
-        omni_mutex_lock(&st->lock);
-        memcpy(st->sps, nalu, len);
-        st->sps_len = len;
-        omni_mutex_unlock(&st->lock);
-    } else if (ntype == 8 && len <= sizeof(st->pps)) {
-        omni_mutex_lock(&st->lock);
-        memcpy(st->pps, nalu, len);
-        st->pps_len = len;
-        omni_mutex_unlock(&st->lock);
-    } else if (ntype == 1 || ntype == 5) {
+    bool is_vcl = false, is_key = false;
+    if (st->is_hevc) {
+        uint8_t htype = (uint8_t)((nalu[0] >> 1) & 0x3F);
+        if (htype == 32 && len <= sizeof(st->vps)) {
+            omni_mutex_lock(&st->lock); memcpy(st->vps, nalu, len); st->vps_len = len; omni_mutex_unlock(&st->lock);
+        } else if (htype == 33 && len <= sizeof(st->sps)) {
+            omni_mutex_lock(&st->lock); memcpy(st->sps, nalu, len); st->sps_len = len; omni_mutex_unlock(&st->lock);
+        } else if (htype == 34 && len <= sizeof(st->pps)) {
+            omni_mutex_lock(&st->lock); memcpy(st->pps, nalu, len); st->pps_len = len; omni_mutex_unlock(&st->lock);
+        } else if (htype <= 21) {
+            is_vcl = true;
+            is_key = (htype >= 16 && htype <= 21);
+        }
+    } else {
+        uint8_t ntype = nalu[0] & 0x1F;
+        if (ntype == 7 && len <= sizeof(st->sps)) {
+            omni_mutex_lock(&st->lock); memcpy(st->sps, nalu, len); st->sps_len = len; omni_mutex_unlock(&st->lock);
+        } else if (ntype == 8 && len <= sizeof(st->pps)) {
+            omni_mutex_lock(&st->lock); memcpy(st->pps, nalu, len); st->pps_len = len; omni_mutex_unlock(&st->lock);
+        } else if (ntype == 1 || ntype == 5) {
+            is_vcl = true;
+            is_key = (ntype == 5);
+        }
+    }
+
+    if (is_vcl) {
         /* Build live single-frame fMP4 media segment for WebSocket MSE subscribers */
         uint32_t dur_ts = 3600;
         omni_mutex_lock(&st->lock);
@@ -254,13 +288,13 @@ static void emit_nalu(RtspCameraStream *st, const uint8_t *nalu, size_t len, int
         st->last_fmp4_pts_ms = pts_ms;
         size_t flen = 0;
         uint8_t *seg = fmp4_build_media_segment(++st->fmp4_seq, st->fmp4_base_ts,
-                                                nalu, len, dur_ts, ntype == 5, &flen);
+                                                nalu, len, dur_ts, is_key, &flen);
         st->fmp4_base_ts += dur_ts;
         if (seg) {
             free(st->last_fmp4_seg);
             st->last_fmp4_seg = seg;
             st->last_fmp4_len = flen;
-            st->last_fmp4_is_keyframe = (ntype == 5);
+            st->last_fmp4_is_keyframe = is_key;
         }
         omni_mutex_unlock(&st->lock);
     }
@@ -288,6 +322,48 @@ static void process_rtp_packet(RtspCameraStream *st, const uint8_t *pkt, size_t 
     const uint8_t *pay = pkt + hdr_len;
     size_t pay_len = plen - hdr_len;
     int64_t now_ms = omni_now_ms();
+
+    if (st->is_hevc) {
+        /* RFC 7798 HEVC RTP depacketizer */
+        if (pay_len < 2) return;
+        uint8_t htype = (uint8_t)((pay[0] >> 1) & 0x3F);
+        if (htype <= 47) {
+            emit_nalu(st, pay, pay_len, now_ms);
+            (*frames_in_sec)++;
+        } else if (htype == 48) { /* Aggregation Packet (AP) */
+            size_t off = 2;
+            while (off + 2 <= pay_len) {
+                uint16_t sz = (uint16_t)((pay[off] << 8) | pay[off + 1]);
+                off += 2;
+                if (off + sz > pay_len) break;
+                emit_nalu(st, pay + off, sz, now_ms);
+                off += sz;
+            }
+            (*frames_in_sec)++;
+        } else if (htype == 49 && pay_len >= 3 && fu_buf) { /* Fragmentation Unit (FU) */
+            uint8_t fu_hdr = pay[2];
+            bool start = (fu_hdr & 0x80) != 0;
+            bool end = (fu_hdr & 0x40) != 0;
+            uint8_t fu_type = fu_hdr & 0x3F;
+            if (start) {
+                *fu_len = 0;
+                fu_buf[(*fu_len)++] = (uint8_t)((pay[0] & 0x81) | (fu_type << 1));
+                fu_buf[(*fu_len)++] = pay[1];
+                *fu_active = true;
+            }
+            if (*fu_active && *fu_len + (pay_len - 3) < 512 * 1024) {
+                memcpy(fu_buf + *fu_len, pay + 3, pay_len - 3);
+                *fu_len += (pay_len - 3);
+                if (end) {
+                    emit_nalu(st, fu_buf, *fu_len, now_ms);
+                    *fu_active = false;
+                    (*frames_in_sec)++;
+                }
+            }
+        }
+        return;
+    }
+
     uint8_t ntype = pay[0] & 0x1F;
     if (ntype >= 1 && ntype <= 23) {
         emit_nalu(st, pay, pay_len, now_ms);
@@ -422,6 +498,10 @@ static void *rtsp_stream_worker(void *arg) {
 
         char track_ctrl[256];
         parse_sdp_info(sdp, st, track_ctrl, sizeof(track_ctrl));
+        if (st->is_hevc) {
+            media_decoder_destroy(st->decoder);
+            st->decoder = media_decoder_create(true);
+        }
 
         char setup_uri[768];
         if (strncmp(track_ctrl, "rtsp://", 7) == 0) omni_strlcpy(setup_uri, track_ctrl, sizeof(setup_uri));
@@ -684,6 +764,31 @@ bool rtsp_manager_get_telemetry(RtspStreamManager *mgr, const char *camera_id, S
         if (mgr->streams[i].in_use && strcmp(mgr->streams[i].camera.id, camera_id) == 0) {
             omni_mutex_lock(&mgr->streams[i].lock);
             *out = mgr->streams[i].telemetry;
+            omni_mutex_unlock(&mgr->streams[i].lock);
+            omni_mutex_unlock(&mgr->lock);
+            return true;
+        }
+    }
+    omni_mutex_unlock(&mgr->lock);
+    return false;
+}
+
+bool rtsp_manager_get_hevc_info(RtspStreamManager *mgr, const char *camera_id,
+                                bool *out_is_hevc, uint8_t *vps, size_t *vps_len) {
+    if (out_is_hevc) *out_is_hevc = false;
+    size_t max_vps = vps_len ? *vps_len : 0;
+    if (vps_len) *vps_len = 0;
+    omni_mutex_lock(&mgr->lock);
+    for (int i = 0; i < OMNI_MAX_CAMERAS; i++) {
+        if (mgr->streams[i].in_use && strcmp(mgr->streams[i].camera.id, camera_id) == 0) {
+            omni_mutex_lock(&mgr->streams[i].lock);
+            if (out_is_hevc) *out_is_hevc = mgr->streams[i].is_hevc;
+            if (vps && vps_len && mgr->streams[i].vps_len > 0) {
+                size_t n = mgr->streams[i].vps_len;
+                if (n > max_vps) n = max_vps;
+                memcpy(vps, mgr->streams[i].vps, n);
+                *vps_len = n;
+            }
             omni_mutex_unlock(&mgr->streams[i].lock);
             omni_mutex_unlock(&mgr->lock);
             return true;

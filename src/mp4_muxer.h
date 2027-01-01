@@ -20,6 +20,9 @@ typedef struct {
     uint32_t height;
     uint32_t timescale; /* 90000 */
 
+    bool is_hevc;
+    uint8_t vps[256];
+    size_t vps_len;
     uint8_t sps[256];
     size_t sps_len;
     uint8_t pps[256];
@@ -42,6 +45,7 @@ typedef struct {
  * Writes ftyp + moov(mvex/trex) once SPS/PPS arrive, then flushes moof+mdat fragments
  * every ~2 seconds or on IDR keyframe. Even sudden power loss leaves all prior fragments playable! */
 bool mp4_muxer_open(OmniMp4Muxer *m, const char *path, uint32_t width, uint32_t height);
+void mp4_muxer_set_hevc(OmniMp4Muxer *m, bool is_hevc, const uint8_t *vps, size_t vps_len);
 void mp4_muxer_set_sps_pps(OmniMp4Muxer *m, const uint8_t *sps, size_t sps_len,
                            const uint8_t *pps, size_t pps_len);
 bool mp4_muxer_write_nalu(OmniMp4Muxer *m, const uint8_t *nalu, size_t len, int64_t pts_ms);
@@ -53,6 +57,11 @@ uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
                                  const uint8_t *sps, size_t sps_len,
                                  const uint8_t *pps, size_t pps_len,
                                  size_t *out_len);
+uint8_t *fmp4_build_init_segment_hevc(uint32_t width, uint32_t height,
+                                      const uint8_t *vps, size_t vps_len,
+                                      const uint8_t *sps, size_t sps_len,
+                                      const uint8_t *pps, size_t pps_len,
+                                      size_t *out_len);
 uint8_t *fmp4_build_media_segment(uint32_t seq_num, uint64_t base_decode_time,
                                   const uint8_t *nalu, size_t nalu_len,
                                   uint32_t duration_ts, bool is_keyframe,

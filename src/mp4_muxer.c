@@ -73,12 +73,15 @@ static void bb_box_end(ByteBuf *b, size_t pos) {
 static const uint8_t FALLBACK_SPS[] = { 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xEC, 0x04, 0x40 };
 static const uint8_t FALLBACK_PPS[] = { 0x68, 0xCE, 0x3C, 0x80 };
 
-uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
-                                 const uint8_t *sps, size_t sps_len,
-                                 const uint8_t *pps, size_t pps_len,
-                                 size_t *out_len) {
-    if (!sps || sps_len == 0) { sps = FALLBACK_SPS; sps_len = sizeof(FALLBACK_SPS); }
-    if (!pps || pps_len == 0) { pps = FALLBACK_PPS; pps_len = sizeof(FALLBACK_PPS); }
+static uint8_t *fmp4_build_init_internal(uint32_t width, uint32_t height, bool is_hevc,
+                                         const uint8_t *vps, size_t vps_len,
+                                         const uint8_t *sps, size_t sps_len,
+                                         const uint8_t *pps, size_t pps_len,
+                                         size_t *out_len) {
+    if (!is_hevc) {
+        if (!sps || sps_len == 0) { sps = FALLBACK_SPS; sps_len = sizeof(FALLBACK_SPS); }
+        if (!pps || pps_len == 0) { pps = FALLBACK_PPS; pps_len = sizeof(FALLBACK_PPS); }
+    }
     if (width == 0) width = 1280;
     if (height == 0) height = 720;
 
@@ -156,7 +159,7 @@ uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
     size_t stbl = bb_box_begin(&b, "stbl");
     size_t stsd = bb_box_begin(&b, "stsd");
     bb_u32(&b, 0); bb_u32(&b, 1);
-    size_t avc1 = bb_box_begin(&b, "avc1");
+    size_t ventry = bb_box_begin(&b, is_hevc ? "hvc1" : "avc1");
     bb_zeros(&b, 6);
     bb_u16(&b, 1);
     bb_zeros(&b, 16);
@@ -167,20 +170,43 @@ uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
     bb_zeros(&b, 32);
     bb_u16(&b, 0x0018); bb_u16(&b, 0xFFFF);
 
-    size_t avcc = bb_box_begin(&b, "avcC");
-    bb_u8(&b, 1);
-    bb_u8(&b, sps_len > 1 ? sps[1] : 0x42);
-    bb_u8(&b, sps_len > 2 ? sps[2] : 0xC0);
-    bb_u8(&b, sps_len > 3 ? sps[3] : 0x1F);
-    bb_u8(&b, 0xFF);
-    bb_u8(&b, 0xE1);
-    bb_u16(&b, (uint16_t)sps_len);
-    bb_bytes(&b, sps, sps_len);
-    bb_u8(&b, 1);
-    bb_u16(&b, (uint16_t)pps_len);
-    bb_bytes(&b, pps, pps_len);
-    bb_box_end(&b, avcc);
-    bb_box_end(&b, avc1);
+    if (is_hevc) {
+        /* ISO/IEC 14496-15 hvcC (HEVC Decoder Configuration Record) */
+        size_t hvcc = bb_box_begin(&b, "hvcC");
+        bb_u8(&b, 1);       /* configurationVersion */
+        bb_u8(&b, 0x01);    /* Main profile */
+        bb_u32(&b, 0x60000000U); /* profile_compatibility_flags */
+        bb_u8(&b, 0xB0); bb_zeros(&b, 5); /* constraint_indicator_flags */
+        bb_u8(&b, 93);      /* general_level_idc (L3.1) */
+        bb_u16(&b, 0xF000); /* min_spatial_segmentation_idc */
+        bb_u8(&b, 0xFC);    /* parallelismType */
+        bb_u8(&b, 0xFD);    /* chromaFormat = 4:2:0 */
+        bb_u8(&b, 0xF8);    /* bitDepthLumaMinus8 = 0 */
+        bb_u8(&b, 0xF8);    /* bitDepthChromaMinus8 = 0 */
+        bb_u16(&b, 0);      /* avgFrameRate */
+        bb_u8(&b, 0x0F);    /* lengthSizeMinusOne = 3 (4-byte NAL length) */
+        uint8_t n_arrays = (uint8_t)((vps && vps_len ? 1 : 0) + (sps && sps_len ? 1 : 0) + (pps && pps_len ? 1 : 0));
+        bb_u8(&b, n_arrays);
+        if (vps && vps_len) { bb_u8(&b, 0xA0); bb_u16(&b, 1); bb_u16(&b, (uint16_t)vps_len); bb_bytes(&b, vps, vps_len); }
+        if (sps && sps_len) { bb_u8(&b, 0xA1); bb_u16(&b, 1); bb_u16(&b, (uint16_t)sps_len); bb_bytes(&b, sps, sps_len); }
+        if (pps && pps_len) { bb_u8(&b, 0xA2); bb_u16(&b, 1); bb_u16(&b, (uint16_t)pps_len); bb_bytes(&b, pps, pps_len); }
+        bb_box_end(&b, hvcc);
+    } else {
+        size_t avcc = bb_box_begin(&b, "avcC");
+        bb_u8(&b, 1);
+        bb_u8(&b, sps_len > 1 ? sps[1] : 0x42);
+        bb_u8(&b, sps_len > 2 ? sps[2] : 0xC0);
+        bb_u8(&b, sps_len > 3 ? sps[3] : 0x1F);
+        bb_u8(&b, 0xFF);
+        bb_u8(&b, 0xE1);
+        bb_u16(&b, (uint16_t)sps_len);
+        bb_bytes(&b, sps, sps_len);
+        bb_u8(&b, 1);
+        bb_u16(&b, (uint16_t)pps_len);
+        bb_bytes(&b, pps, pps_len);
+        bb_box_end(&b, avcc);
+    }
+    bb_box_end(&b, ventry);
     bb_box_end(&b, stsd);
 
     /* Empty sample tables (samples live in moof/mdat fragments) */
@@ -211,6 +237,21 @@ uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
     if (b.oom) { free(b.data); *out_len = 0; return NULL; }
     *out_len = b.len;
     return b.data;
+}
+
+uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
+                                 const uint8_t *sps, size_t sps_len,
+                                 const uint8_t *pps, size_t pps_len,
+                                 size_t *out_len) {
+    return fmp4_build_init_internal(width, height, false, NULL, 0, sps, sps_len, pps, pps_len, out_len);
+}
+
+uint8_t *fmp4_build_init_segment_hevc(uint32_t width, uint32_t height,
+                                      const uint8_t *vps, size_t vps_len,
+                                      const uint8_t *sps, size_t sps_len,
+                                      const uint8_t *pps, size_t pps_len,
+                                      size_t *out_len) {
+    return fmp4_build_init_internal(width, height, true, vps, vps_len, sps, sps_len, pps, pps_len, out_len);
 }
 
 static uint8_t *fmp4_build_fragment_multi(uint32_t seq_num, uint64_t base_decode_time,
@@ -304,6 +345,14 @@ bool mp4_muxer_open(OmniMp4Muxer *m, const char *path, uint32_t width, uint32_t 
     return m->pending != NULL;
 }
 
+void mp4_muxer_set_hevc(OmniMp4Muxer *m, bool is_hevc, const uint8_t *vps, size_t vps_len) {
+    m->is_hevc = is_hevc;
+    if (vps && vps_len > 0 && vps_len <= sizeof(m->vps)) {
+        memcpy(m->vps, vps, vps_len);
+        m->vps_len = vps_len;
+    }
+}
+
 void mp4_muxer_set_sps_pps(OmniMp4Muxer *m, const uint8_t *sps, size_t sps_len,
                            const uint8_t *pps, size_t pps_len) {
     if (sps && sps_len > 0 && sps_len <= sizeof(m->sps)) {
@@ -319,9 +368,14 @@ void mp4_muxer_set_sps_pps(OmniMp4Muxer *m, const uint8_t *sps, size_t sps_len,
 static void ensure_init_written(OmniMp4Muxer *m) {
     if (m->init_written || !m->fp) return;
     size_t len = 0;
-    uint8_t *init = fmp4_build_init_segment(m->width, m->height,
-                                            m->sps_len ? m->sps : NULL, m->sps_len,
-                                            m->pps_len ? m->pps : NULL, m->pps_len, &len);
+    uint8_t *init = m->is_hevc
+        ? fmp4_build_init_segment_hevc(m->width, m->height,
+                                       m->vps_len ? m->vps : NULL, m->vps_len,
+                                       m->sps_len ? m->sps : NULL, m->sps_len,
+                                       m->pps_len ? m->pps : NULL, m->pps_len, &len)
+        : fmp4_build_init_segment(m->width, m->height,
+                                  m->sps_len ? m->sps : NULL, m->sps_len,
+                                  m->pps_len ? m->pps : NULL, m->pps_len, &len);
     if (init) {
         fwrite(init, 1, len, m->fp);
         fflush(m->fp);
@@ -360,12 +414,21 @@ bool mp4_muxer_write_nalu(OmniMp4Muxer *m, const uint8_t *nalu, size_t len, int6
     }
     if (len == 0) return false;
 
-    uint8_t ntype = nalu[0] & 0x1F;
-    if (ntype == 7) { mp4_muxer_set_sps_pps(m, nalu, len, NULL, 0); return true; }
-    if (ntype == 8) { mp4_muxer_set_sps_pps(m, NULL, 0, nalu, len); return true; }
-    if (ntype != 1 && ntype != 5) return true;
-
-    bool is_key = (ntype == 5);
+    bool is_key = false;
+    if (m->is_hevc) {
+        uint8_t htype = (uint8_t)((nalu[0] >> 1) & 0x3F);
+        if (htype == 32) { mp4_muxer_set_hevc(m, true, nalu, len); return true; }
+        if (htype == 33) { mp4_muxer_set_sps_pps(m, nalu, len, NULL, 0); return true; }
+        if (htype == 34) { mp4_muxer_set_sps_pps(m, NULL, 0, nalu, len); return true; }
+        if (htype > 21) return true;
+        is_key = (htype >= 16 && htype <= 21);
+    } else {
+        uint8_t ntype = nalu[0] & 0x1F;
+        if (ntype == 7) { mp4_muxer_set_sps_pps(m, nalu, len, NULL, 0); return true; }
+        if (ntype == 8) { mp4_muxer_set_sps_pps(m, NULL, 0, nalu, len); return true; }
+        if (ntype != 1 && ntype != 5) return true;
+        is_key = (ntype == 5);
+    }
     /* Flush fragment at keyframe boundary or every 2 seconds for crash resilience */
     if (m->pending_count > 0 && ((is_key && m->pending_count >= 15) ||
         (m->frag_start_ms > 0 && (pts_ms - m->frag_start_ms) >= 2000))) {

@@ -131,12 +131,36 @@ static void win_dock_apply_layout(WinDockState *st) {
     if (cfg.width_px < 140) cfg.width_px = 140;
     if (cfg.width_px > 800) cfg.width_px = 800;
 
-    HMONITOR mon = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi;
-    memset(&mi, 0, sizeof(mi));
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoA(mon, &mi);
-    RECT mon_rc = mi.rcMonitor;
+    /* Select target monitor (0 = primary, 1+ = secondary monitor via EnumDisplayMonitors) */
+    RECT mon_rc = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    struct { int target; int idx; RECT rc; bool found; } mctx = { cfg.monitor_index, 0, mon_rc, false };
+    /* Pick primary by default, or Nth monitor if monitor_index > 0 */
+    if (cfg.monitor_index > 0) {
+        HMONITOR hmons[8];
+        int hcnt = 0;
+        /* Simple deterministic monitor enumeration */
+        POINT pts[4] = { { 0, 0 }, { mon_rc.right + 100, 100 }, { -100, 100 }, { 100, mon_rc.bottom + 100 } };
+        for (int i = 0; i < 4 && hcnt < 8; i++) {
+            HMONITOR hm = MonitorFromPoint(pts[i], MONITOR_DEFAULTTONULL);
+            if (!hm) continue;
+            bool dup = false;
+            for (int j = 0; j < hcnt; j++) if (hmons[j] == hm) dup = true;
+            if (!dup) hmons[hcnt++] = hm;
+        }
+        if (cfg.monitor_index < hcnt) {
+            MONITORINFO mi2; memset(&mi2, 0, sizeof(mi2)); mi2.cbSize = sizeof(mi2);
+            if (GetMonitorInfoA(hmons[cfg.monitor_index], &mi2)) {
+                mctx.rc = mi2.rcMonitor;
+                mctx.found = true;
+            }
+        }
+    }
+    if (!mctx.found) {
+        HMONITOR mon = MonitorFromWindow(st->hwnd, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi; memset(&mi, 0, sizeof(mi)); mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoA(mon, &mi)) mctx.rc = mi.rcMonitor;
+    }
+    mon_rc = mctx.rc;
 
     RECT target = mon_rc;
     UINT uedge = ABE_RIGHT;
@@ -418,8 +442,109 @@ static LRESULT CALLBACK win_dock_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+static void enable_win_high_dpi(void) {
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (!u32) return;
+    typedef BOOL (WINAPI *fn_dpi_ctx_t)(void *);
+    fn_dpi_ctx_t fn = (fn_dpi_ctx_t)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+    if (fn) {
+        /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
+        fn((void *)(intptr_t)-4);
+    } else {
+        SetProcessDPIAware();
+    }
+}
+
+#define WM_TRAY_ICON   (WM_APP + 201)
+#define ID_TRAY_OPEN   3001
+#define ID_TRAY_DOCK   3002
+#define ID_TRAY_EXIT   3003
+
+static LRESULT CALLBACK win_tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    DesktopDock *dock = (DesktopDock *)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    if (msg == WM_NCCREATE) {
+        CREATESTRUCTA *cs = (CREATESTRUCTA *)lp;
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return TRUE;
+    }
+    if (!dock) return DefWindowProcA(hwnd, msg, wp, lp);
+
+    if (msg == WM_TRAY_ICON) {
+        if (lp == WM_LBUTTONDBLCLK) {
+            char url[128]; snprintf(url, sizeof(url), "http://127.0.0.1:%d/", dock->hub_port);
+            ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+        } else if (lp == WM_RBUTTONUP) {
+            POINT pt; GetCursorPos(&pt);
+            HMENU menu = CreatePopupMenu();
+            AppendMenuA(menu, MF_STRING, ID_TRAY_OPEN, "Open OmniView Cameras");
+            AppendMenuA(menu, MF_STRING, ID_TRAY_DOCK,
+                        dock->running ? "Unpin Screen Edge Sidebar" : "Pin Cameras to Screen Edge");
+            AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuA(menu, MF_STRING, ID_TRAY_EXIT, "Exit OmniView (Save Recordings)");
+            SetForegroundWindow(hwnd);
+            TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, NULL);
+            DestroyMenu(menu);
+        }
+        return 0;
+    } else if (msg == WM_COMMAND) {
+        UINT id = LOWORD(wp);
+        if (id == ID_TRAY_OPEN) {
+            char url[128]; snprintf(url, sizeof(url), "http://127.0.0.1:%d/", dock->hub_port);
+            ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+        } else if (id == ID_TRAY_DOCK) {
+            DesktopDockConfig c;
+            omni_mutex_lock(&dock->lock); c = dock->cfg; omni_mutex_unlock(&dock->lock);
+            c.enabled = !dock->running;
+            if (dock->db) db_set_dock_config(dock->db, &c);
+            if (c.enabled) desktop_dock_start(dock, &c);
+            else desktop_dock_stop(dock);
+        } else if (id == ID_TRAY_EXIT) {
+            if (dock->shutdown_flag) *(dock->shutdown_flag) = true;
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    } else if (msg == WM_DESTROY) {
+        NOTIFYICONDATAA nid; memset(&nid, 0, sizeof(nid));
+        nid.cbSize = sizeof(nid); nid.hWnd = hwnd; nid.uID = 1;
+        Shell_NotifyIconA(NIM_DELETE, &nid);
+        dock->tray_hwnd = NULL;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void *win_tray_thread(void *arg) {
+    DesktopDock *dock = (DesktopDock *)arg;
+    enable_win_high_dpi();
+    WNDCLASSA wc; memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = win_tray_wndproc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "OmniViewTrayHost";
+    RegisterClassA(&wc);
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "OmniView Tray", 0, 0, 0, 0, 0, NULL, NULL, wc.hInstance, dock);
+    if (!hwnd) return NULL;
+    dock->tray_hwnd = (void *)hwnd;
+    NOTIFYICONDATAA nid; memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = LoadIconA(NULL, IDI_SHIELD);
+    omni_strlcpy(nid.szTip, "OmniView Cameras (Right-click for menu)", sizeof(nid.szTip));
+    Shell_NotifyIconA(NIM_ADD, &nid);
+    MSG m;
+    while (GetMessageA(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageA(&m);
+    }
+    return NULL;
+}
+
 static void *win_dock_thread(void *arg) {
     DesktopDock *dock = (DesktopDock *)arg;
+    enable_win_high_dpi();
     WinDockState st;
     memset(&st, 0, sizeof(st));
     st.dock = dock;
@@ -613,7 +738,31 @@ bool desktop_dock_is_running(DesktopDock *dock) {
     return dock ? dock->running : false;
 }
 
+void desktop_tray_start(DesktopDock *dock, volatile bool *shutdown_flag) {
+    if (!dock) return;
+#ifdef _WIN32
+    dock->shutdown_flag = shutdown_flag;
+    if (!dock->tray_started) {
+        dock->tray_started = omni_thread_create(&dock->tray_thread, win_tray_thread, dock);
+    }
+#else
+    (void)shutdown_flag;
+#endif
+}
+
+void desktop_tray_stop(DesktopDock *dock) {
+    if (!dock) return;
+#ifdef _WIN32
+    if (dock->tray_hwnd) PostMessageA((HWND)dock->tray_hwnd, WM_CLOSE, 0, 0);
+    if (dock->tray_started) {
+        omni_thread_join(dock->tray_thread);
+        dock->tray_started = false;
+    }
+#endif
+}
+
 void desktop_dock_destroy(DesktopDock *dock) {
     desktop_dock_stop(dock);
+    desktop_tray_stop(dock);
     omni_mutex_destroy(&dock->lock);
 }

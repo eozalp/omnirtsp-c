@@ -73,8 +73,12 @@ static bool start_slot_locked(RecordingManager *rm, const CameraEntity *cam,
     }
 
     if (rm->rtsp) {
-        uint8_t sps[256], pps[256];
-        size_t slen = sizeof(sps), plen = sizeof(pps);
+        bool is_hevc = false;
+        uint8_t vps[256], sps[256], pps[256];
+        size_t vlen = sizeof(vps), slen = sizeof(sps), plen = sizeof(pps);
+        if (rtsp_manager_get_hevc_info(rm->rtsp, cam->id, &is_hevc, vps, &vlen) && is_hevc) {
+            mp4_muxer_set_hevc(&slot->muxer, true, vlen ? vps : NULL, vlen);
+        }
         if (rtsp_manager_get_sps_pps(rm->rtsp, cam->id, sps, &slen, pps, &plen)) {
             mp4_muxer_set_sps_pps(&slot->muxer, slen ? sps : NULL, slen, plen ? pps : NULL, plen);
         }

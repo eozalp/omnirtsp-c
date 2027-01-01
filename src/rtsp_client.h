@@ -28,7 +28,10 @@ typedef struct {
     volatile bool running;
     bool thread_started;
 
-    /* Latest cached SPS/PPS */
+    /* Latest cached VPS/SPS/PPS (H.264 + H.265 HEVC) */
+    bool is_hevc;
+    uint8_t vps[256];
+    size_t vps_len;
     uint8_t sps[256];
     size_t sps_len;
     uint8_t pps[256];
@@ -80,6 +83,8 @@ bool rtsp_manager_get_telemetry(RtspStreamManager *mgr, const char *camera_id, S
 void rtsp_manager_set_recording_flag(RtspStreamManager *mgr, const char *camera_id, bool rec);
 bool rtsp_manager_get_sps_pps(RtspStreamManager *mgr, const char *camera_id,
                               uint8_t *sps, size_t *sps_len, uint8_t *pps, size_t *pps_len);
+bool rtsp_manager_get_hevc_info(RtspStreamManager *mgr, const char *camera_id,
+                                bool *out_is_hevc, uint8_t *vps, size_t *vps_len);
 
 /* Grab latest in-memory JPEG frame */
 bool rtsp_manager_capture_jpeg(RtspStreamManager *mgr, const char *camera_id,
