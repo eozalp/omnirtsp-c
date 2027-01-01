@@ -21,6 +21,10 @@
 #include <libssh2.h>
 #endif
 
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
+
 static volatile bool g_keep_running = true;
 
 static void handle_signal(int sig) {
@@ -52,14 +56,13 @@ static void on_rtsp_decoded(const char *camera_id, const uint8_t *rgb64x36,
 
 static void on_motion_triggered(const CameraEntity *cam, const MotionAlertEntity *alert, void *ud) {
     AppCallbacksCtx *ctx = (AppCallbacksCtx *)ud;
-    printf("[MOTION] %s (%d%%): %s\n", cam->name, alert->motion_level, alert->description);
+    omni_log("MOTION", "%s (%d%%): %s", cam->name, alert->motion_level, alert->description);
     recorder_start(ctx->recorder, cam->id, CLIP_TRIGGER_MOTION_ALERT, alert->motion_level);
 }
 
 static void on_clip_finalized(const RecordedClipEntity *clip, void *ud) {
     AppCallbacksCtx *ctx = (AppCallbacksCtx *)ud;
-    printf("[REC] Finalized fMP4 clip %s (%ds, %.2f MB) -> %s\n",
-           clip->id, clip->duration_seconds, clip->file_size_mb, clip->file_path);
+    omni_log("REC", "Saved %s (%ds, %.2f MB)", clip->camera_name, clip->duration_seconds, clip->file_size_mb);
     CloudConfigEntity cc;
     db_get_cloud_config(ctx->db, &cc);
     if (cc.auto_sync_recordings && ctx->upload_queue) {
@@ -68,7 +71,7 @@ static void on_clip_finalized(const RecordedClipEntity *clip, void *ud) {
 }
 
 static int run_nvr_engine(const char *data_dir, int override_port, bool start_node,
-                          bool start_sidebar, int dock_edge_override, int dock_width_override,
+                          bool start_sidebar, bool no_browser, int dock_edge_override, int dock_width_override,
                           const char *tls_cert, const char *tls_key, const char *reset_pass);
 
 #ifdef _WIN32
@@ -97,7 +100,7 @@ static void WINAPI win_svc_main(DWORD argc, LPSTR *argv) {
     g_svc_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
     g_svc_status.dwCurrentState = SERVICE_RUNNING;
     SetServiceStatus(g_svc_handle, &g_svc_status);
-    run_nvr_engine(g_svc_data_dir, g_svc_port, g_svc_node, false, -1, 0, g_svc_cert, g_svc_key, NULL);
+    run_nvr_engine(g_svc_data_dir, g_svc_port, g_svc_node, false, true, -1, 0, g_svc_cert, g_svc_key, NULL);
     g_svc_status.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(g_svc_handle, &g_svc_status);
 }
@@ -133,6 +136,7 @@ static void print_usage(const char *prog) {
            "  --port <port>          Remote Hub HTTP/HTTPS port (default: 8088)\n"
            "  --node                 Also start Camera Node RTSP (8554) & Control (8555)\n"
            "  --sidebar              Launch Always-on-Top Desktop Dock Sidebar (reserves screen edge)\n"
+           "  --no-browser           Start silently in tray without auto-opening browser\n"
            "  --dock-edge l|r|t|b    Screen edge for Desktop Sidebar: left, right, top, bottom\n"
            "  --dock-width <px>      Size in pixels for Desktop Sidebar (140-800, default: 380)\n"
            "  --tls-cert <pem>       Enable HTTPS/WSS with PEM certificate\n"
@@ -152,6 +156,7 @@ int main(int argc, char **argv) {
     int override_port = 0;
     bool start_node = false;
     bool start_sidebar = false;
+    bool no_browser = false;
     int dock_edge_override = -1;
     int dock_width_override = 0;
 #ifdef _WIN32
@@ -160,11 +165,15 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+#ifdef _WIN32
+            if (AttachConsole(ATTACH_PARENT_PROCESS)) { freopen("CONOUT$", "w", stdout); }
+#endif
             print_usage(argv[0]); return 0;
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) data_dir = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) override_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--node") == 0) start_node = true;
         else if (strcmp(argv[i], "--sidebar") == 0) start_sidebar = true;
+        else if (strcmp(argv[i], "--no-browser") == 0) no_browser = true;
         else if (strcmp(argv[i], "--dock-edge") == 0 && i + 1 < argc) {
             const char *ev = argv[++i];
             if (omni_strcasecmp(ev, "left") == 0 || omni_strcasecmp(ev, "l") == 0) dock_edge_override = 1;
@@ -180,9 +189,11 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
         else if (strcmp(argv[i], "--service") == 0) run_as_service = true;
         else if (strcmp(argv[i], "--install-service") == 0) {
+            if (AttachConsole(ATTACH_PARENT_PROCESS)) { freopen("CONOUT$", "w", stdout); }
             printf("%s\n", win_install_service(argv[0]) ? "Installed Windows Service 'OmniViewRTSP'" : "Failed (run as Administrator)");
             return 0;
         } else if (strcmp(argv[i], "--remove-service") == 0) {
+            if (AttachConsole(ATTACH_PARENT_PROCESS)) { freopen("CONOUT$", "w", stdout); }
             printf("%s\n", win_remove_service() ? "Removed Windows Service 'OmniViewRTSP'" : "Failed (run as Administrator)");
             return 0;
         }
@@ -200,12 +211,12 @@ int main(int argc, char **argv) {
         return StartServiceCtrlDispatcherA(tbl) ? 0 : 1;
     }
 #endif
-    return run_nvr_engine(data_dir, override_port, start_node, start_sidebar,
+    return run_nvr_engine(data_dir, override_port, start_node, start_sidebar, no_browser,
                           dock_edge_override, dock_width_override, tls_cert, tls_key, reset_pass);
 }
 
 static int run_nvr_engine(const char *data_dir, int override_port, bool start_node,
-                          bool start_sidebar, int dock_edge_override, int dock_width_override,
+                          bool start_sidebar, bool no_browser, int dock_edge_override, int dock_width_override,
                           const char *tls_cert, const char *tls_key, const char *reset_pass) {
 
     if (!omni_platform_init()) { fprintf(stderr, "Platform init failed\n"); return 1; }
@@ -271,7 +282,7 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
             if (l >= sizeof(cid)) l = sizeof(cid) - 1;
             memcpy(cid, p, l);
             if (cid[0] && recorder_start(recorder, cid, CLIP_TRIGGER_MANUAL, 0)) {
-                printf("[REC] Auto-resumed manual recording for camera '%s'\n", cid);
+                omni_log("REC", "Auto-resumed recording for camera '%s'", cid);
             }
             p = (*end == ',') ? (end + 1) : end;
         }
@@ -281,8 +292,8 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     db_get_node_config(db, &ncfg);
     if (start_node || ncfg.role != NODE_ROLE_MASTER_NVR) {
         if (camera_node_start(node)) {
-            printf("[NODE] RTSP Node listening on :%d%s (Control :%d)\n",
-                   ncfg.rtsp_port, ncfg.stream_path, ncfg.control_port);
+            omni_log("NODE", "RTSP Node listening on :%d%s (Control :%d)",
+                     ncfg.rtsp_port, ncfg.stream_path, ncfg.control_port);
         }
     }
 
@@ -291,11 +302,11 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     hub->dock = dock;
     desktop_tray_start(dock, &hub->shutdown_requested);
     if (tls_cert && tls_key) {
-        if (hub_server_enable_tls(hub, tls_cert, tls_key)) printf("[TLS] HTTPS/WSS enabled\n");
-        else fprintf(stderr, "[TLS] Failed to load %s / %s\n", tls_cert, tls_key);
+        if (hub_server_enable_tls(hub, tls_cert, tls_key)) omni_log("TLS", "HTTPS/WSS enabled");
+        else omni_log("TLS", "Failed to load %s / %s", tls_cert, tls_key);
     }
     if (!hub_server_start(hub)) {
-        fprintf(stderr, "Failed to bind Hub server on port %d\n", hcfg.port);
+        omni_log("ERR", "Failed to bind Hub server on port %d", hcfg.port);
         return 1;
     }
 
@@ -308,28 +319,34 @@ static int run_nvr_engine(const char *data_dir, int override_port, bool start_no
     if (dcfg.enabled && desktop_dock_is_supported()) {
         if (desktop_dock_start(dock, &dcfg)) {
             const char *en[] = { "RIGHT", "LEFT", "TOP", "BOTTOM" };
-            printf("[DOCK] Desktop Sidebar docked on %s edge (%dpx, reserve=%s, topmost=%s)\n",
-                   en[dcfg.edge & 3], dcfg.width_px,
-                   dcfg.reserve_workarea ? "ON" : "OFF", dcfg.always_on_top ? "ON" : "OFF");
+            omni_log("DOCK", "Desktop Sidebar docked on %s edge (%dpx, reserve=%s, topmost=%s)",
+                     en[dcfg.edge & 3], dcfg.width_px,
+                     dcfg.reserve_workarea ? "ON" : "OFF", dcfg.always_on_top ? "ON" : "OFF");
         }
     }
 
     NetworkEndpoint eps[OMNI_MAX_ENDPOINTS];
     int ep_n = omni_enumerate_endpoints(hcfg.port, hcfg.external_url, eps, OMNI_MAX_ENDPOINTS);
-    printf("============================================================\n");
-    printf(" OmniView RTSP Production Pure-C NVR v%s\n", OMNIRTSP_VERSION);
-    printf(" DB Engine : %s\n", db_using_sqlite(db) ? "SQLite3 (WAL mode)" : "In-Memory");
-    printf(" Recording : Crash-proof Fragmented MP4 (fMP4)\n");
-    printf(" Live Video: WebSocket fMP4 (MSE)%s\n", media_decoder_available() ? " + Native libav/JPEG" : "");
-    printf(" Protocol  : %s (%d-worker bounded pool)\n", hub->tls_enabled ? "HTTPS/WSS" : "HTTP/WS", HUB_POOL_WORKERS);
-    printf(" Login     : %s / (default: omniview)\n", hcfg.username);
-    for (int i = 0; i < ep_n; i++) printf(" Web UI    : %s (%s)\n", eps[i].url, eps[i].interface_name);
-    printf("============================================================\n");
-    fflush(stdout);
+    omni_log("SYS", "OmniView RTSP Pure-C NVR v%s started (%s, %s, %d workers)",
+             OMNIRTSP_VERSION, db_using_sqlite(db) ? "SQLite3-WAL" : "Memory",
+             hub->tls_enabled ? "HTTPS/WSS" : "HTTP/WS", HUB_POOL_WORKERS);
+    omni_log("SYS", "Live Video: WebSocket fMP4 (MSE)%s | Login: %s",
+             media_decoder_available() ? " + Native libav/JPEG" : "", hcfg.username);
+    for (int i = 0; i < ep_n; i++) omni_log("NET", "Web UI: %s (%s)", eps[i].url, eps[i].interface_name);
+
+#ifdef _WIN32
+    if (!no_browser && !dcfg.enabled) {
+        char open_url[128];
+        snprintf(open_url, sizeof(open_url), "http://127.0.0.1:%d/", hcfg.port);
+        ShellExecuteA(NULL, "open", open_url, NULL, NULL, SW_SHOWNORMAL);
+    }
+#else
+    (void)no_browser;
+#endif
 
     while (g_keep_running && !hub->shutdown_requested) omni_sleep_ms(500);
 
-    printf("\n[SHUTDOWN] Stopping Hub, restoring desktop dock, flushing fMP4 writers...\n");
+    omni_log("SYS", "Stopping Hub, restoring desktop dock, flushing fMP4 writers...");
     desktop_dock_destroy(dock);
     hub_server_destroy(hub);
     camera_node_destroy(node);

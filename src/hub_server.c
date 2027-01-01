@@ -1290,6 +1290,25 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             send_json(&conn, 400, "{\"error\":\"QR failed\"}");
         }
     }
+    else if (strcmp(path, "/api/logs") == 0 && strcmp(method, "GET") == 0) {
+        char (*lines)[OMNI_LOG_LINE_MAX] = (char (*)[OMNI_LOG_LINE_MAX])malloc(OMNI_LOG_RING_CAP * OMNI_LOG_LINE_MAX);
+        int n = lines ? omni_log_get_lines(lines, OMNI_LOG_RING_CAP) : 0;
+        JsonBuf jb; jbuf_init(&jb, 4096);
+        jbuf_append_raw(&jb, "{\"lines\":[");
+        for (int i = 0; i < n; i++) {
+            if (i > 0) jbuf_append_raw(&jb, ",");
+            jbuf_append_str(&jb, lines[i]);
+        }
+        jbuf_append_raw(&jb, "]}");
+        send_json(&conn, 200, jb.data);
+        jbuf_free(&jb);
+        free(lines);
+    }
+    else if (strcmp(path, "/api/logs/clear") == 0 && strcmp(method, "POST") == 0) {
+        omni_log_clear();
+        omni_log("SYS", "Console cleared");
+        send_json(&conn, 200, "{\"ok\":true}");
+    }
     else if (strcmp(path, "/api/shutdown") == 0 && strcmp(method, "POST") == 0) {
         send_json(&conn, 200, "{\"ok\":true,\"message\":\"Flushing fMP4 writers and shutting down...\"}");
         srv->shutdown_requested = true;

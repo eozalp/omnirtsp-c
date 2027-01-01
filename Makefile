@@ -50,6 +50,7 @@ endif
 ifeq ($(OS),Windows_NT)
 	TARGET = omnirtsp.exe
 	TEST_TARGET = omnirtsp_tests.exe
+	APP_LDFLAGS += -mwindows
 	LDFLAGS += -Wl,--gc-sections -s -lws2_32 -liphlpapi -ladvapi32 -lmpr -lshell32 -luser32 -lgdi32
 else
 	TARGET = omnirtsp
@@ -61,7 +62,7 @@ endif
 all: $(TARGET)
 
 $(TARGET): $(CORE_SRC) src/main.c
-	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) src/main.c $(LDFLAGS) $(EXTRA_LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) src/main.c $(APP_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS)
 
 test: $(TEST_TARGET)
 	./$(TEST_TARGET)

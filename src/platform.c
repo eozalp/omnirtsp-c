@@ -8,6 +8,7 @@
 #include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
@@ -33,7 +34,17 @@
   #include <netinet/tcp.h>
 #endif
 
+static omni_mutex_t g_log_lock;
+static bool g_log_lock_init = false;
+static char g_log_ring[OMNI_LOG_RING_CAP][OMNI_LOG_LINE_MAX];
+static int g_log_head = 0;
+static int g_log_count = 0;
+
 bool omni_platform_init(void) {
+    if (!g_log_lock_init) {
+        omni_mutex_init(&g_log_lock);
+        g_log_lock_init = true;
+    }
 #ifdef _WIN32
     WSADATA wsa;
     return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
@@ -47,6 +58,63 @@ void omni_platform_cleanup(void) {
 #ifdef _WIN32
     WSACleanup();
 #endif
+    if (g_log_lock_init) {
+        omni_mutex_destroy(&g_log_lock);
+        g_log_lock_init = false;
+    }
+}
+
+void omni_log(const char *tag, const char *fmt, ...) {
+    char msg[OMNI_LOG_LINE_MAX - 24];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    time_t secs = time(NULL);
+    struct tm lt;
+#ifdef _WIN32
+    localtime_s(&lt, &secs);
+#else
+    localtime_r(&secs, &lt);
+#endif
+    char line[OMNI_LOG_LINE_MAX];
+    snprintf(line, sizeof(line), "[%02d:%02d:%02d] [%s] %s",
+             lt.tm_hour, lt.tm_min, lt.tm_sec, (tag && tag[0]) ? tag : "SYS", msg);
+
+    if (g_log_lock_init) omni_mutex_lock(&g_log_lock);
+    int idx = (g_log_head + g_log_count) % OMNI_LOG_RING_CAP;
+    if (g_log_count < OMNI_LOG_RING_CAP) {
+        g_log_count++;
+    } else {
+        g_log_head = (g_log_head + 1) % OMNI_LOG_RING_CAP;
+    }
+    omni_strlcpy(g_log_ring[idx], line, sizeof(g_log_ring[idx]));
+    if (g_log_lock_init) omni_mutex_unlock(&g_log_lock);
+
+#ifndef _WIN32
+    printf("%s\n", line);
+    fflush(stdout);
+#endif
+}
+
+int omni_log_get_lines(char out_lines[][OMNI_LOG_LINE_MAX], int max_lines) {
+    if (!out_lines || max_lines <= 0) return 0;
+    if (g_log_lock_init) omni_mutex_lock(&g_log_lock);
+    int n = g_log_count < max_lines ? g_log_count : max_lines;
+    int start = (g_log_head + (g_log_count - n)) % OMNI_LOG_RING_CAP;
+    for (int i = 0; i < n; i++) {
+        omni_strlcpy(out_lines[i], g_log_ring[(start + i) % OMNI_LOG_RING_CAP], OMNI_LOG_LINE_MAX);
+    }
+    if (g_log_lock_init) omni_mutex_unlock(&g_log_lock);
+    return n;
+}
+
+void omni_log_clear(void) {
+    if (g_log_lock_init) omni_mutex_lock(&g_log_lock);
+    g_log_head = 0;
+    g_log_count = 0;
+    if (g_log_lock_init) omni_mutex_unlock(&g_log_lock);
 }
 
 int64_t omni_now_ms(void) {
@@ -631,7 +699,7 @@ bool omni_autostart_set(bool enable, const char *data_dir, int port) {
     bool ok = false;
     if (enable) {
         char cmd[1200];
-        snprintf(cmd, sizeof(cmd), "\"%s\" --data-dir \"%s\" --port %d", exe, dd, p);
+        snprintf(cmd, sizeof(cmd), "\"%s\" --data-dir \"%s\" --port %d --no-browser", exe, dd, p);
         ok = (RegSetValueExA(key, "OmniViewRTSP", 0, REG_SZ,
                              (const BYTE *)cmd, (DWORD)(strlen(cmd) + 1)) == ERROR_SUCCESS);
     } else {

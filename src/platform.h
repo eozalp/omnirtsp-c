@@ -105,4 +105,11 @@ int omni_strncasecmp(const char *a, const char *b, size_t n);
 const char *omni_strcasestr(const char *haystack, const char *needle);
 void omni_strlcpy(char *dst, const char *src, size_t dst_size);
 
+/* In-memory ring-buffer Console Log (embedded in Web UI Settings; zero console window needed!) */
+#define OMNI_LOG_RING_CAP 160
+#define OMNI_LOG_LINE_MAX 224
+void omni_log(const char *tag, const char *fmt, ...);
+int  omni_log_get_lines(char out_lines[][OMNI_LOG_LINE_MAX], int max_lines);
+void omni_log_clear(void);
+
 #endif /* OMNI_PLATFORM_H */

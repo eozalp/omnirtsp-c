@@ -608,6 +608,7 @@ static void *rtsp_stream_worker(void *arg) {
             st->telemetry.has_error = true;
             omni_strlcpy(st->telemetry.error_message, "Connection failed", sizeof(st->telemetry.error_message));
             omni_mutex_unlock(&st->lock);
+            omni_log("RTSP", "%s: Connection failed (%s:%d)", st->camera.name, u.host, u.port);
             rtsp_sleep_cancelable(st, 3000);
             continue;
         }
@@ -645,6 +646,7 @@ static void *rtsp_stream_worker(void *arg) {
             if (status == 401) omni_strlcpy(st->telemetry.error_message, "Auth failed (401)", sizeof(st->telemetry.error_message));
             else snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "DESCRIBE failed (%d)", status);
             omni_mutex_unlock(&st->lock);
+            omni_log("RTSP", "%s: %s", st->camera.name, status == 401 ? "Auth failed (401)" : "DESCRIBE failed");
             omni_socket_close(sock);
             rtsp_sleep_cancelable(st, 3000);
             continue;
@@ -745,6 +747,7 @@ static void *rtsp_stream_worker(void *arg) {
             st->telemetry.has_error = true;
             snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "SETUP failed (%d)", status);
             omni_mutex_unlock(&st->lock);
+            omni_log("RTSP", "%s: SETUP failed (%d)", st->camera.name, status);
             omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
             omni_socket_close(sock);
             rtsp_sleep_cancelable(st, 3000);
@@ -777,6 +780,7 @@ static void *rtsp_stream_worker(void *arg) {
             st->telemetry.has_error = true;
             snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "PLAY failed (%d)", status);
             omni_mutex_unlock(&st->lock);
+            omni_log("RTSP", "%s: PLAY failed (%d)", st->camera.name, status);
             omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
             omni_socket_close(sock);
             rtsp_sleep_cancelable(st, 3000);
@@ -790,6 +794,7 @@ static void *rtsp_stream_worker(void *arg) {
         st->telemetry.error_message[0] = '\0';
         if (!st->telemetry.codec[0]) omni_strlcpy(st->telemetry.codec, "H.264", sizeof(st->telemetry.codec));
         omni_mutex_unlock(&st->lock);
+        omni_log("RTSP", "%s: LIVE (%s, %s)", st->camera.name, st->is_hevc ? "H.265" : "H.264", use_udp ? "UDP" : "TCP");
 
         int64_t stat_start = omni_monotonic_ms(), last_ka = stat_start;
         int frames_in_sec = 0;
