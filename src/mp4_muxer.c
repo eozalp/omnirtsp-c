@@ -298,6 +298,7 @@ bool mp4_muxer_open(OmniMp4Muxer *m, const char *path, uint32_t width, uint32_t 
     m->last_pts_ms = -1;
     m->fp = fopen(path, "wb");
     if (!m->fp) return false;
+    setvbuf(m->fp, NULL, _IOFBF, 65536);
     m->pending_cap = 64;
     m->pending = (Fmp4PendingSample *)calloc(m->pending_cap, sizeof(Fmp4PendingSample));
     return m->pending != NULL;

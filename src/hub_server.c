@@ -1164,26 +1164,25 @@ cleanup:
     omni_mutex_unlock(&srv->lock);
 }
 
-/* Bounded worker pool thread */
+/* Bounded worker pool thread (zero-CPU idle wait via condition variable) */
 static void *hub_pool_worker(void *arg) {
     RemoteHubServer *srv = (RemoteHubServer *)arg;
-    while (srv->running) {
+    for (;;) {
         HubQueuedJob job;
-        bool has_job = false;
         omni_mutex_lock(&srv->lock);
-        if (srv->q_count > 0) {
-            job = srv->job_queue[srv->q_head];
-            srv->q_head = (srv->q_head + 1) % HUB_POOL_QUEUE_CAP;
-            srv->q_count--;
-            has_job = true;
+        while (srv->running && srv->q_count == 0) {
+            omni_cond_wait(&srv->q_cond, &srv->lock);
         }
+        if (!srv->running && srv->q_count == 0) {
+            omni_mutex_unlock(&srv->lock);
+            break;
+        }
+        job = srv->job_queue[srv->q_head];
+        srv->q_head = (srv->q_head + 1) % HUB_POOL_QUEUE_CAP;
+        srv->q_count--;
         omni_mutex_unlock(&srv->lock);
 
-        if (has_job) {
-            handle_client_connection(srv, job.sock, job.client_ip);
-        } else {
-            omni_sleep_ms(10);
-        }
+        handle_client_connection(srv, job.sock, job.client_ip);
     }
     return NULL;
 }
@@ -1196,6 +1195,7 @@ static void *hub_accept_worker(void *arg) {
         omni_socket_t s = accept(srv->listen_sock, (struct sockaddr *)&cli, &clen);
         if (s == OMNI_INVALID_SOCKET) { if (!srv->running) break; omni_sleep_ms(20); continue; }
 
+        omni_socket_tune_low_latency(s, 0, 262144);
         char ip[64];
         inet_ntop(AF_INET, &cli.sin_addr, ip, sizeof(ip));
 
@@ -1205,6 +1205,7 @@ static void *hub_accept_worker(void *arg) {
             omni_strlcpy(srv->job_queue[srv->q_tail].client_ip, ip, sizeof(srv->job_queue[srv->q_tail].client_ip));
             srv->q_tail = (srv->q_tail + 1) % HUB_POOL_QUEUE_CAP;
             srv->q_count++;
+            omni_cond_signal(&srv->q_cond);
             omni_mutex_unlock(&srv->lock);
         } else {
             omni_mutex_unlock(&srv->lock);
@@ -1222,6 +1223,7 @@ void hub_server_init(RemoteHubServer *srv, OmniDatabase *db, RtspStreamManager *
     srv->motion = motion; srv->node = node; srv->upload_queue = upload_queue;
     srv->listen_sock = OMNI_INVALID_SOCKET;
     omni_mutex_init(&srv->lock);
+    omni_cond_init(&srv->q_cond);
 }
 
 bool hub_server_enable_tls(RemoteHubServer *srv, const char *cert_file, const char *key_file) {
@@ -1247,6 +1249,7 @@ void hub_server_destroy(RemoteHubServer *srv) {
 #ifdef OMNI_HAVE_OPENSSL
     if (srv->ssl_ctx) { SSL_CTX_free(srv->ssl_ctx); srv->ssl_ctx = NULL; }
 #endif
+    omni_cond_destroy(&srv->q_cond);
     omni_mutex_destroy(&srv->lock);
 }
 
@@ -1271,7 +1274,10 @@ bool hub_server_start(RemoteHubServer *srv) {
 
 void hub_server_stop(RemoteHubServer *srv) {
     if (!srv->started) return;
+    omni_mutex_lock(&srv->lock);
     srv->running = false;
+    omni_cond_broadcast(&srv->q_cond);
+    omni_mutex_unlock(&srv->lock);
     omni_socket_close(srv->listen_sock);
     srv->listen_sock = OMNI_INVALID_SOCKET;
     omni_thread_join(srv->accept_thread);

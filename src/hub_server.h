@@ -53,6 +53,7 @@ typedef struct {
     DesktopDock *dock;
 
     omni_mutex_t lock;
+    omni_cond_t q_cond;
     omni_socket_t listen_sock;
     omni_thread_t accept_thread;
     omni_thread_t pool_threads[HUB_POOL_WORKERS];

@@ -154,6 +154,54 @@ void omni_mutex_unlock(omni_mutex_t *m) {
 #endif
 }
 
+void omni_cond_init(omni_cond_t *c) {
+#ifdef _WIN32
+    InitializeConditionVariable(c);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
+
+void omni_cond_destroy(omni_cond_t *c) {
+#ifdef _WIN32
+    (void)c;
+#else
+    pthread_cond_destroy(c);
+#endif
+}
+
+void omni_cond_wait(omni_cond_t *c, omni_mutex_t *m) {
+#ifdef _WIN32
+    SleepConditionVariableCS(c, m, INFINITE);
+#else
+    pthread_cond_wait(c, m);
+#endif
+}
+
+void omni_cond_signal(omni_cond_t *c) {
+#ifdef _WIN32
+    WakeConditionVariable(c);
+#else
+    pthread_cond_signal(c);
+#endif
+}
+
+void omni_cond_broadcast(omni_cond_t *c) {
+#ifdef _WIN32
+    WakeAllConditionVariable(c);
+#else
+    pthread_cond_broadcast(c);
+#endif
+}
+
+void omni_socket_tune_low_latency(omni_socket_t s, int rcvbuf, int sndbuf) {
+    if (s == OMNI_INVALID_SOCKET) return;
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    if (rcvbuf > 0) setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
+    if (sndbuf > 0) setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
+}
+
 #ifdef _WIN32
 typedef struct {
     omni_thread_fn fn;
@@ -305,6 +353,7 @@ omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
     if (sock != OMNI_INVALID_SOCKET) {
         omni_socket_set_timeout(sock, timeout_ms > 0 ? timeout_ms : 5000,
                                 timeout_ms > 0 ? timeout_ms : 5000);
+        omni_socket_tune_low_latency(sock, 524288, 0);
     }
     return sock;
 }

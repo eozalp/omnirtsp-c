@@ -17,6 +17,7 @@
   #define OMNI_INVALID_SOCKET INVALID_SOCKET
   typedef HANDLE omni_thread_t;
   typedef CRITICAL_SECTION omni_mutex_t;
+  typedef CONDITION_VARIABLE omni_cond_t;
   #define OMNI_PATH_SEP '\\'
 #else
   #include <sys/types.h>
@@ -30,6 +31,7 @@
   #define OMNI_INVALID_SOCKET (-1)
   typedef pthread_t omni_thread_t;
   typedef pthread_mutex_t omni_mutex_t;
+  typedef pthread_cond_t omni_cond_t;
   #define OMNI_PATH_SEP '/'
 #endif
 
@@ -52,6 +54,11 @@ void omni_mutex_init(omni_mutex_t *m);
 void omni_mutex_destroy(omni_mutex_t *m);
 void omni_mutex_lock(omni_mutex_t *m);
 void omni_mutex_unlock(omni_mutex_t *m);
+void omni_cond_init(omni_cond_t *c);
+void omni_cond_destroy(omni_cond_t *c);
+void omni_cond_wait(omni_cond_t *c, omni_mutex_t *m);
+void omni_cond_signal(omni_cond_t *c);
+void omni_cond_broadcast(omni_cond_t *c);
 bool omni_thread_create(omni_thread_t *t, omni_thread_fn fn, void *arg);
 void omni_thread_join(omni_thread_t t);
 void omni_thread_detach(omni_thread_t t);
@@ -60,6 +67,7 @@ void omni_thread_detach(omni_thread_t t);
 void omni_socket_close(omni_socket_t s);
 bool omni_socket_set_timeout(omni_socket_t s, int recv_ms, int send_ms);
 bool omni_socket_set_nonblocking(omni_socket_t s, bool nb);
+void omni_socket_tune_low_latency(omni_socket_t s, int rcvbuf, int sndbuf);
 omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms);
 omni_socket_t omni_tcp_listen(const char *bind_ip, int port, int backlog);
 int omni_socket_send_all(omni_socket_t s, const void *data, size_t len);
