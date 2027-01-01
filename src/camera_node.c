@@ -4,6 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/select.h>
+#include <sys/time.h>
+#endif
 
 #ifdef OMNI_HAVE_FFMPEG
 #include <libavformat/avformat.h>

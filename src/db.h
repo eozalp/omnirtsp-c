@@ -37,6 +37,7 @@ typedef struct {
     RemoteHubConfig hub;
     CameraNodeConfig node;
     DesktopDockConfig dock;
+    char persisted_recs[2048];
 } OmniDatabase;
 
 bool db_init(OmniDatabase *db, const char *data_dir);

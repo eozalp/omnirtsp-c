@@ -848,8 +848,11 @@ void db_get_persisted_recordings(OmniDatabase *db, char *out_csv, size_t cap) {
             }
             sqlite3_finalize(st);
         }
+        omni_mutex_unlock(&db->lock);
+        return;
     }
 #endif
+    omni_strlcpy(out_csv, db->persisted_recs, cap);
     omni_mutex_unlock(&db->lock);
 }
 
@@ -882,6 +885,7 @@ void db_set_persisted_recording(OmniDatabase *db, const char *camera_id, bool ac
     }
 
     omni_mutex_lock(&db->lock);
+    omni_strlcpy(db->persisted_recs, next, sizeof(db->persisted_recs));
 #ifdef OMNI_HAVE_SQLITE3
     if (db->sql) {
         sqlite3_stmt *st = NULL;

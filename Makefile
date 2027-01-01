@@ -53,6 +53,7 @@ ifeq ($(OS),Windows_NT)
 else
 	TARGET = omnirtsp
 	TEST_TARGET = omnirtsp_tests
+	CFLAGS += -D_GNU_SOURCE -D_DEFAULT_SOURCE
 	LDFLAGS += -lpthread -lm
 endif
 
