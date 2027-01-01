@@ -1,0 +1,414 @@
+#include "mp4_muxer.h"
+#include "platform.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* Dynamic byte buffer for building ISO BMFF boxes in memory */
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+    bool oom;
+} ByteBuf;
+
+static void bb_init(ByteBuf *b, size_t cap) {
+    b->len = 0;
+    b->cap = cap > 0 ? cap : 1024;
+    b->data = (uint8_t *)malloc(b->cap);
+    b->oom = (b->data == NULL);
+    if (b->oom) b->cap = 0;
+}
+
+static void bb_reserve(ByteBuf *b, size_t extra) {
+    if (b->oom || b->len + extra <= b->cap) return;
+    size_t nc = b->cap ? b->cap * 2 : 1024;
+    while (nc < b->len + extra) nc *= 2;
+    uint8_t *p = (uint8_t *)realloc(b->data, nc);
+    if (!p) { b->oom = true; return; }
+    b->data = p;
+    b->cap = nc;
+}
+
+static void bb_bytes(ByteBuf *b, const void *src, size_t n) {
+    bb_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+static void bb_u8(ByteBuf *b, uint8_t v) { bb_bytes(b, &v, 1); }
+static void bb_u16(ByteBuf *b, uint16_t v) {
+    uint8_t t[2] = { (uint8_t)(v >> 8), (uint8_t)(v) };
+    bb_bytes(b, t, 2);
+}
+static void bb_u32(ByteBuf *b, uint32_t v) {
+    uint8_t t[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)(v) };
+    bb_bytes(b, t, 4);
+}
+static void bb_u64(ByteBuf *b, uint64_t v) {
+    bb_u32(b, (uint32_t)(v >> 32));
+    bb_u32(b, (uint32_t)(v & 0xFFFFFFFFULL));
+}
+static void bb_zeros(ByteBuf *b, size_t n) {
+    bb_reserve(b, n);
+    if (b->oom) return;
+    memset(b->data + b->len, 0, n);
+    b->len += n;
+}
+static size_t bb_box_begin(ByteBuf *b, const char tag[4]) {
+    size_t pos = b->len;
+    bb_u32(b, 0);
+    bb_bytes(b, tag, 4);
+    return pos;
+}
+static void bb_box_end(ByteBuf *b, size_t pos) {
+    if (b->oom || pos + 4 > b->len) return;
+    uint32_t sz = (uint32_t)(b->len - pos);
+    b->data[pos]     = (uint8_t)(sz >> 24);
+    b->data[pos + 1] = (uint8_t)(sz >> 16);
+    b->data[pos + 2] = (uint8_t)(sz >> 8);
+    b->data[pos + 3] = (uint8_t)(sz);
+}
+
+static const uint8_t FALLBACK_SPS[] = { 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xEC, 0x04, 0x40 };
+static const uint8_t FALLBACK_PPS[] = { 0x68, 0xCE, 0x3C, 0x80 };
+
+uint8_t *fmp4_build_init_segment(uint32_t width, uint32_t height,
+                                 const uint8_t *sps, size_t sps_len,
+                                 const uint8_t *pps, size_t pps_len,
+                                 size_t *out_len) {
+    if (!sps || sps_len == 0) { sps = FALLBACK_SPS; sps_len = sizeof(FALLBACK_SPS); }
+    if (!pps || pps_len == 0) { pps = FALLBACK_PPS; pps_len = sizeof(FALLBACK_PPS); }
+    if (width == 0) width = 1280;
+    if (height == 0) height = 720;
+
+    ByteBuf b;
+    bb_init(&b, 1024);
+
+    /* ftyp */
+    size_t ftyp = bb_box_begin(&b, "ftyp");
+    bb_bytes(&b, "isom", 4);
+    bb_u32(&b, 0x200);
+    bb_bytes(&b, "isomiso5iso6mp41", 16);
+    bb_box_end(&b, ftyp);
+
+    /* moov */
+    size_t moov = bb_box_begin(&b, "moov");
+
+    /* mvhd */
+    size_t mvhd = bb_box_begin(&b, "mvhd");
+    bb_u32(&b, 0);
+    bb_u32(&b, 0); bb_u32(&b, 0);
+    bb_u32(&b, 90000);
+    bb_u32(&b, 0); /* unknown duration for fragmented */
+    bb_u32(&b, 0x00010000);
+    bb_u16(&b, 0x0100);
+    bb_zeros(&b, 10);
+    static const uint32_t unity[9] = { 0x00010000,0,0, 0,0x00010000,0, 0,0,0x40000000 };
+    for (int i = 0; i < 9; i++) bb_u32(&b, unity[i]);
+    bb_zeros(&b, 24);
+    bb_u32(&b, 2);
+    bb_box_end(&b, mvhd);
+
+    /* trak */
+    size_t trak = bb_box_begin(&b, "trak");
+    size_t tkhd = bb_box_begin(&b, "tkhd");
+    bb_u32(&b, 0x00000003);
+    bb_u32(&b, 0); bb_u32(&b, 0);
+    bb_u32(&b, 1); /* track_id = 1 */
+    bb_u32(&b, 0);
+    bb_u32(&b, 0);
+    bb_zeros(&b, 16);
+    for (int i = 0; i < 9; i++) bb_u32(&b, unity[i]);
+    bb_u32(&b, width << 16);
+    bb_u32(&b, height << 16);
+    bb_box_end(&b, tkhd);
+
+    size_t mdia = bb_box_begin(&b, "mdia");
+    size_t mdhd = bb_box_begin(&b, "mdhd");
+    bb_u32(&b, 0); bb_u32(&b, 0); bb_u32(&b, 0);
+    bb_u32(&b, 90000);
+    bb_u32(&b, 0);
+    bb_u16(&b, 0x55C4); bb_u16(&b, 0);
+    bb_box_end(&b, mdhd);
+
+    size_t hdlr = bb_box_begin(&b, "hdlr");
+    bb_u32(&b, 0); bb_u32(&b, 0);
+    bb_bytes(&b, "vide", 4);
+    bb_zeros(&b, 12);
+    bb_bytes(&b, "VideoHandler\0", 13);
+    bb_box_end(&b, hdlr);
+
+    size_t minf = bb_box_begin(&b, "minf");
+    size_t vmhd = bb_box_begin(&b, "vmhd");
+    bb_u32(&b, 1); bb_zeros(&b, 8);
+    bb_box_end(&b, vmhd);
+
+    size_t dinf = bb_box_begin(&b, "dinf");
+    size_t dref = bb_box_begin(&b, "dref");
+    bb_u32(&b, 0); bb_u32(&b, 1);
+    size_t url = bb_box_begin(&b, "url ");
+    bb_u32(&b, 1);
+    bb_box_end(&b, url);
+    bb_box_end(&b, dref);
+    bb_box_end(&b, dinf);
+
+    size_t stbl = bb_box_begin(&b, "stbl");
+    size_t stsd = bb_box_begin(&b, "stsd");
+    bb_u32(&b, 0); bb_u32(&b, 1);
+    size_t avc1 = bb_box_begin(&b, "avc1");
+    bb_zeros(&b, 6);
+    bb_u16(&b, 1);
+    bb_zeros(&b, 16);
+    bb_u16(&b, (uint16_t)width);
+    bb_u16(&b, (uint16_t)height);
+    bb_u32(&b, 0x00480000); bb_u32(&b, 0x00480000);
+    bb_u32(&b, 0); bb_u16(&b, 1);
+    bb_zeros(&b, 32);
+    bb_u16(&b, 0x0018); bb_u16(&b, 0xFFFF);
+
+    size_t avcc = bb_box_begin(&b, "avcC");
+    bb_u8(&b, 1);
+    bb_u8(&b, sps_len > 1 ? sps[1] : 0x42);
+    bb_u8(&b, sps_len > 2 ? sps[2] : 0xC0);
+    bb_u8(&b, sps_len > 3 ? sps[3] : 0x1F);
+    bb_u8(&b, 0xFF);
+    bb_u8(&b, 0xE1);
+    bb_u16(&b, (uint16_t)sps_len);
+    bb_bytes(&b, sps, sps_len);
+    bb_u8(&b, 1);
+    bb_u16(&b, (uint16_t)pps_len);
+    bb_bytes(&b, pps, pps_len);
+    bb_box_end(&b, avcc);
+    bb_box_end(&b, avc1);
+    bb_box_end(&b, stsd);
+
+    /* Empty sample tables (samples live in moof/mdat fragments) */
+    size_t stts = bb_box_begin(&b, "stts"); bb_u32(&b, 0); bb_u32(&b, 0); bb_box_end(&b, stts);
+    size_t stsc = bb_box_begin(&b, "stsc"); bb_u32(&b, 0); bb_u32(&b, 0); bb_box_end(&b, stsc);
+    size_t stsz = bb_box_begin(&b, "stsz"); bb_u32(&b, 0); bb_u32(&b, 0); bb_u32(&b, 0); bb_box_end(&b, stsz);
+    size_t stco = bb_box_begin(&b, "stco"); bb_u32(&b, 0); bb_u32(&b, 0); bb_box_end(&b, stco);
+
+    bb_box_end(&b, stbl);
+    bb_box_end(&b, minf);
+    bb_box_end(&b, mdia);
+    bb_box_end(&b, trak);
+
+    /* mvex + trex (required for fragmented MP4 / MSE) */
+    size_t mvex = bb_box_begin(&b, "mvex");
+    size_t trex = bb_box_begin(&b, "trex");
+    bb_u32(&b, 0); /* version + flags */
+    bb_u32(&b, 1); /* track_id */
+    bb_u32(&b, 1); /* default_sample_description_index */
+    bb_u32(&b, 3600); /* default_sample_duration */
+    bb_u32(&b, 0); /* default_sample_size */
+    bb_u32(&b, 0); /* default_sample_flags */
+    bb_box_end(&b, trex);
+    bb_box_end(&b, mvex);
+
+    bb_box_end(&b, moov);
+
+    if (b.oom) { free(b.data); *out_len = 0; return NULL; }
+    *out_len = b.len;
+    return b.data;
+}
+
+static uint8_t *fmp4_build_fragment_multi(uint32_t seq_num, uint64_t base_decode_time,
+                                          const Fmp4PendingSample *samples, size_t count,
+                                          size_t *out_len) {
+    ByteBuf b;
+    bb_init(&b, 2048);
+
+    size_t moof = bb_box_begin(&b, "moof");
+
+    size_t mfhd = bb_box_begin(&b, "mfhd");
+    bb_u32(&b, 0);
+    bb_u32(&b, seq_num);
+    bb_box_end(&b, mfhd);
+
+    size_t traf = bb_box_begin(&b, "traf");
+
+    size_t tfhd = bb_box_begin(&b, "tfhd");
+    bb_u32(&b, 0x020000); /* default-base-is-moof */
+    bb_u32(&b, 1);        /* track_id */
+    bb_box_end(&b, tfhd);
+
+    size_t tfdt = bb_box_begin(&b, "tfdt");
+    bb_u32(&b, 0x01000000); /* version 1 (64-bit baseMediaDecodeTime) */
+    bb_u64(&b, base_decode_time);
+    bb_box_end(&b, tfdt);
+
+    size_t trun = bb_box_begin(&b, "trun");
+    /* flags: data-offset-present (0x1) | sample-duration (0x100) | sample-size (0x200) | sample-flags (0x400) */
+    bb_u32(&b, 0x000701);
+    bb_u32(&b, (uint32_t)count);
+    size_t data_offset_pos = b.len;
+    bb_u32(&b, 0); /* patched below */
+    for (size_t i = 0; i < count; i++) {
+        bb_u32(&b, samples[i].duration_ts);
+        bb_u32(&b, samples[i].size + 4);
+        /* keyframe: 0x02000000 (depends_on=2), non-key: 0x01010000 (depends_on=1, non_sync=1) */
+        bb_u32(&b, samples[i].is_keyframe ? 0x02000000U : 0x01010000U);
+    }
+    bb_box_end(&b, trun);
+    bb_box_end(&b, traf);
+    bb_box_end(&b, moof);
+
+    /* Patch trun data_offset = moof_size + 8 (mdat header) */
+    if (!b.oom && data_offset_pos + 4 <= b.len) {
+        uint32_t data_off = (uint32_t)(b.len - moof + 8);
+        b.data[data_offset_pos]     = (uint8_t)(data_off >> 24);
+        b.data[data_offset_pos + 1] = (uint8_t)(data_off >> 16);
+        b.data[data_offset_pos + 2] = (uint8_t)(data_off >> 8);
+        b.data[data_offset_pos + 3] = (uint8_t)(data_off);
+    }
+
+    /* mdat */
+    size_t mdat = bb_box_begin(&b, "mdat");
+    for (size_t i = 0; i < count; i++) {
+        bb_u32(&b, samples[i].size);
+        bb_bytes(&b, samples[i].data, samples[i].size);
+    }
+    bb_box_end(&b, mdat);
+
+    if (b.oom) { free(b.data); *out_len = 0; return NULL; }
+    *out_len = b.len;
+    return b.data;
+}
+
+uint8_t *fmp4_build_media_segment(uint32_t seq_num, uint64_t base_decode_time,
+                                  const uint8_t *nalu, size_t nalu_len,
+                                  uint32_t duration_ts, bool is_keyframe,
+                                  size_t *out_len) {
+    Fmp4PendingSample s;
+    s.data = (uint8_t *)nalu;
+    s.size = (uint32_t)nalu_len;
+    s.duration_ts = duration_ts > 0 ? duration_ts : 3600;
+    s.is_keyframe = is_keyframe;
+    return fmp4_build_fragment_multi(seq_num, base_decode_time, &s, 1, out_len);
+}
+
+bool mp4_muxer_open(OmniMp4Muxer *m, const char *path, uint32_t width, uint32_t height) {
+    memset(m, 0, sizeof(*m));
+    omni_strlcpy(m->file_path, path, sizeof(m->file_path));
+    m->width = width > 0 ? width : 1280;
+    m->height = height > 0 ? height : 720;
+    m->timescale = 90000;
+    m->seq_number = 1;
+    m->last_pts_ms = -1;
+    m->fp = fopen(path, "wb");
+    if (!m->fp) return false;
+    m->pending_cap = 64;
+    m->pending = (Fmp4PendingSample *)calloc(m->pending_cap, sizeof(Fmp4PendingSample));
+    return m->pending != NULL;
+}
+
+void mp4_muxer_set_sps_pps(OmniMp4Muxer *m, const uint8_t *sps, size_t sps_len,
+                           const uint8_t *pps, size_t pps_len) {
+    if (sps && sps_len > 0 && sps_len <= sizeof(m->sps)) {
+        memcpy(m->sps, sps, sps_len);
+        m->sps_len = sps_len;
+    }
+    if (pps && pps_len > 0 && pps_len <= sizeof(m->pps)) {
+        memcpy(m->pps, pps, pps_len);
+        m->pps_len = pps_len;
+    }
+}
+
+static void ensure_init_written(OmniMp4Muxer *m) {
+    if (m->init_written || !m->fp) return;
+    size_t len = 0;
+    uint8_t *init = fmp4_build_init_segment(m->width, m->height,
+                                            m->sps_len ? m->sps : NULL, m->sps_len,
+                                            m->pps_len ? m->pps : NULL, m->pps_len, &len);
+    if (init) {
+        fwrite(init, 1, len, m->fp);
+        fflush(m->fp);
+        free(init);
+        m->init_written = true;
+    }
+}
+
+bool mp4_muxer_flush_fragment(OmniMp4Muxer *m) {
+    if (!m || !m->fp || m->pending_count == 0) return true;
+    ensure_init_written(m);
+    size_t flen = 0;
+    uint8_t *frag = fmp4_build_fragment_multi(m->seq_number++, m->base_decode_time,
+                                              m->pending, m->pending_count, &flen);
+    if (frag) {
+        fwrite(frag, 1, flen, m->fp);
+        fflush(m->fp);
+        free(frag);
+    }
+    for (size_t i = 0; i < m->pending_count; i++) {
+        m->base_decode_time += m->pending[i].duration_ts;
+        m->total_duration_ts += m->pending[i].duration_ts;
+        free(m->pending[i].data);
+    }
+    m->pending_count = 0;
+    m->frag_start_ms = 0;
+    return true;
+}
+
+bool mp4_muxer_write_nalu(OmniMp4Muxer *m, const uint8_t *nalu, size_t len, int64_t pts_ms) {
+    if (!m || !m->fp || !nalu || len == 0 || m->finalized) return false;
+    if (len >= 4 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 0 && nalu[3] == 1) {
+        nalu += 4; len -= 4;
+    } else if (len >= 3 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 1) {
+        nalu += 3; len -= 3;
+    }
+    if (len == 0) return false;
+
+    uint8_t ntype = nalu[0] & 0x1F;
+    if (ntype == 7) { mp4_muxer_set_sps_pps(m, nalu, len, NULL, 0); return true; }
+    if (ntype == 8) { mp4_muxer_set_sps_pps(m, NULL, 0, nalu, len); return true; }
+    if (ntype != 1 && ntype != 5) return true;
+
+    bool is_key = (ntype == 5);
+    /* Flush fragment at keyframe boundary or every 2 seconds for crash resilience */
+    if (m->pending_count > 0 && ((is_key && m->pending_count >= 15) ||
+        (m->frag_start_ms > 0 && (pts_ms - m->frag_start_ms) >= 2000))) {
+        mp4_muxer_flush_fragment(m);
+    }
+
+    if (m->pending_count >= m->pending_cap) {
+        size_t nc = m->pending_cap * 2;
+        Fmp4PendingSample *np = (Fmp4PendingSample *)realloc(m->pending, nc * sizeof(Fmp4PendingSample));
+        if (!np) return false;
+        m->pending = np;
+        m->pending_cap = nc;
+    }
+
+    uint32_t dur_ts = 3600;
+    if (m->last_pts_ms >= 0 && pts_ms > m->last_pts_ms) {
+        int64_t d = pts_ms - m->last_pts_ms;
+        if (d > 5 && d < 2000) dur_ts = (uint32_t)(d * 90);
+    }
+    m->last_pts_ms = pts_ms;
+    if (m->pending_count == 0) m->frag_start_ms = pts_ms;
+
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return false;
+    memcpy(copy, nalu, len);
+
+    Fmp4PendingSample *s = &m->pending[m->pending_count++];
+    s->data = copy;
+    s->size = (uint32_t)len;
+    s->duration_ts = dur_ts;
+    s->is_keyframe = is_key;
+    return true;
+}
+
+int mp4_muxer_close(OmniMp4Muxer *m) {
+    if (!m || !m->fp || m->finalized) return 0;
+    m->finalized = true;
+    ensure_init_written(m);
+    mp4_muxer_flush_fragment(m);
+    fflush(m->fp);
+    fclose(m->fp);
+    m->fp = NULL;
+    free(m->pending);
+    m->pending = NULL;
+    int dur_s = (int)(m->total_duration_ts / m->timescale);
+    return dur_s > 0 ? dur_s : 1;
+}

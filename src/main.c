@@ -1,0 +1,290 @@
+#include "omnirtsp.h"
+#include "platform.h"
+#include "db.h"
+#include "rtsp_client.h"
+#include "motion.h"
+#include "recorder.h"
+#include "storage_sync.h"
+#include "camera_node.h"
+#include "hub_server.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+
+#ifdef OMNI_HAVE_LIBCURL
+#include <curl/curl.h>
+#endif
+
+#ifdef OMNI_HAVE_LIBSSH2
+#include <libssh2.h>
+#endif
+
+static volatile bool g_keep_running = true;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_keep_running = false;
+}
+
+typedef struct {
+    OmniDatabase *db;
+    RecordingManager *recorder;
+    MotionEngine *motion;
+    StorageUploadQueue *upload_queue;
+} AppCallbacksCtx;
+
+static void on_rtsp_nalu(const char *camera_id, const uint8_t *nalu, size_t len,
+                         int64_t pts_ms, void *ud) {
+    AppCallbacksCtx *ctx = (AppCallbacksCtx *)ud;
+    recorder_on_nalu(ctx->recorder, camera_id, nalu, len, pts_ms);
+}
+
+static void on_rtsp_decoded(const char *camera_id, const uint8_t *rgb64x36,
+                            const uint8_t *jpeg, size_t jpeg_len, void *ud) {
+    AppCallbacksCtx *ctx = (AppCallbacksCtx *)ud;
+    CameraEntity cam;
+    if (db_get_camera(ctx->db, camera_id, &cam)) {
+        motion_process_frame(ctx->motion, &cam, rgb64x36, jpeg, jpeg_len, NULL);
+    }
+}
+
+static void on_motion_triggered(const CameraEntity *cam, const MotionAlertEntity *alert, void *ud) {
+    AppCallbacksCtx *ctx = (AppCallbacksCtx *)ud;
+    printf("[MOTION] %s (%d%%): %s\n", cam->name, alert->motion_level, alert->description);
+    recorder_start(ctx->recorder, cam->id, CLIP_TRIGGER_MOTION_ALERT, alert->motion_level);
+}
+
+static void on_clip_finalized(const RecordedClipEntity *clip, void *ud) {
+    AppCallbacksCtx *ctx = (AppCallbacksCtx *)ud;
+    printf("[REC] Finalized fMP4 clip %s (%ds, %.2f MB) -> %s\n",
+           clip->id, clip->duration_seconds, clip->file_size_mb, clip->file_path);
+    CloudConfigEntity cc;
+    db_get_cloud_config(ctx->db, &cc);
+    if (cc.auto_sync_recordings && ctx->upload_queue) {
+        storage_queue_enqueue(ctx->upload_queue, clip->id);
+    }
+}
+
+static int run_nvr_engine(const char *data_dir, int override_port, bool start_node,
+                          const char *tls_cert, const char *tls_key, const char *reset_pass);
+
+#ifdef _WIN32
+static SERVICE_STATUS g_svc_status;
+static SERVICE_STATUS_HANDLE g_svc_handle = NULL;
+static const char *g_svc_data_dir = "./omniview_data";
+static int g_svc_port = 0;
+static bool g_svc_node = false;
+static const char *g_svc_cert = NULL;
+static const char *g_svc_key = NULL;
+
+static void WINAPI win_svc_ctrl(DWORD ctrl) {
+    if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
+        g_svc_status.dwCurrentState = SERVICE_STOP_PENDING;
+        SetServiceStatus(g_svc_handle, &g_svc_status);
+        g_keep_running = false;
+    }
+}
+
+static void WINAPI win_svc_main(DWORD argc, LPSTR *argv) {
+    (void)argc; (void)argv;
+    g_svc_handle = RegisterServiceCtrlHandlerA("OmniViewRTSP", win_svc_ctrl);
+    if (!g_svc_handle) return;
+    memset(&g_svc_status, 0, sizeof(g_svc_status));
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    g_svc_status.dwCurrentState = SERVICE_RUNNING;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+    run_nvr_engine(g_svc_data_dir, g_svc_port, g_svc_node, g_svc_cert, g_svc_key, NULL);
+    g_svc_status.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(g_svc_handle, &g_svc_status);
+}
+
+static bool win_install_service(const char *exe_path) {
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return false;
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --service", exe_path);
+    SC_HANDLE svc = CreateServiceA(scm, "OmniViewRTSP", "OmniView RTSP NVR Hub",
+        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    bool ok = (svc != NULL);
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+static bool win_remove_service(void) {
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceA(scm, "OmniViewRTSP", DELETE);
+    bool ok = svc && DeleteService(svc);
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+#endif
+
+static void print_usage(const char *prog) {
+    printf("OmniView RTSP - Production Pure C NVR & Camera Node v%s\n"
+           "Usage: %s [options]\n"
+           "  --data-dir <path>      Data/recordings directory (default: ./omniview_data)\n"
+           "  --port <port>          Remote Hub HTTP/HTTPS port (default: 8088)\n"
+           "  --node                 Also start Camera Node RTSP (8554) & Control (8555)\n"
+           "  --tls-cert <pem>       Enable HTTPS/WSS with PEM certificate\n"
+           "  --tls-key <pem>        TLS private key PEM\n"
+           "  --reset-password <p>   Set Remote Hub admin password\n"
+#ifdef _WIN32
+           "  --install-service      Register as Windows Service (auto-start)\n"
+           "  --remove-service       Uninstall Windows Service\n"
+#endif
+           "  --help                 Show this help\n",
+           OMNIRTSP_VERSION, prog);
+}
+
+int main(int argc, char **argv) {
+    const char *data_dir = "./omniview_data";
+    const char *tls_cert = NULL, *tls_key = NULL, *reset_pass = NULL;
+    int override_port = 0;
+    bool start_node = false;
+#ifdef _WIN32
+    bool run_as_service = false;
+#endif
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]); return 0;
+        } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) data_dir = argv[++i];
+        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) override_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--node") == 0) start_node = true;
+        else if (strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) tls_cert = argv[++i];
+        else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) tls_key = argv[++i];
+        else if (strcmp(argv[i], "--reset-password") == 0 && i + 1 < argc) reset_pass = argv[++i];
+#ifdef _WIN32
+        else if (strcmp(argv[i], "--service") == 0) run_as_service = true;
+        else if (strcmp(argv[i], "--install-service") == 0) {
+            printf("%s\n", win_install_service(argv[0]) ? "Installed Windows Service 'OmniViewRTSP'" : "Failed (run as Administrator)");
+            return 0;
+        } else if (strcmp(argv[i], "--remove-service") == 0) {
+            printf("%s\n", win_remove_service() ? "Removed Windows Service 'OmniViewRTSP'" : "Failed (run as Administrator)");
+            return 0;
+        }
+#endif
+    }
+
+#ifdef _WIN32
+    if (run_as_service) {
+        g_svc_data_dir = data_dir; g_svc_port = override_port;
+        g_svc_node = start_node; g_svc_cert = tls_cert; g_svc_key = tls_key;
+        SERVICE_TABLE_ENTRYA tbl[] = {
+            { "OmniViewRTSP", win_svc_main },
+            { NULL, NULL }
+        };
+        return StartServiceCtrlDispatcherA(tbl) ? 0 : 1;
+    }
+#endif
+    return run_nvr_engine(data_dir, override_port, start_node, tls_cert, tls_key, reset_pass);
+}
+
+static int run_nvr_engine(const char *data_dir, int override_port, bool start_node,
+                          const char *tls_cert, const char *tls_key, const char *reset_pass) {
+
+    if (!omni_platform_init()) { fprintf(stderr, "Platform init failed\n"); return 1; }
+#ifdef OMNI_HAVE_LIBCURL
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+#endif
+#ifdef OMNI_HAVE_LIBSSH2
+    libssh2_init(0);
+#endif
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    OmniDatabase *db = (OmniDatabase *)calloc(1, sizeof(OmniDatabase));
+    RtspStreamManager *rtsp = (RtspStreamManager *)calloc(1, sizeof(RtspStreamManager));
+    MotionEngine *motion = (MotionEngine *)calloc(1, sizeof(MotionEngine));
+    RecordingManager *recorder = (RecordingManager *)calloc(1, sizeof(RecordingManager));
+    CameraNodeServer *node = (CameraNodeServer *)calloc(1, sizeof(CameraNodeServer));
+    StorageUploadQueue *uqueue = (StorageUploadQueue *)calloc(1, sizeof(StorageUploadQueue));
+    RemoteHubServer *hub = (RemoteHubServer *)calloc(1, sizeof(RemoteHubServer));
+    if (!db || !rtsp || !motion || !recorder || !node || !uqueue || !hub) {
+        fprintf(stderr, "Out of memory\n"); return 1;
+    }
+
+    db_init(db, data_dir);
+
+    RemoteHubConfig hcfg;
+    db_get_hub_config(db, &hcfg);
+    if (override_port > 0) hcfg.port = override_port;
+    if (reset_pass && reset_pass[0]) db_set_hub_password(&hcfg, reset_pass);
+    db_set_hub_config(db, &hcfg);
+
+    rtsp_manager_init(rtsp);
+    motion_init(motion, db);
+    recorder_init(recorder, db, rtsp);
+    camera_node_init(node, db);
+    storage_queue_init(uqueue, db);
+
+    AppCallbacksCtx cb_ctx = { db, recorder, motion, uqueue };
+    rtsp_manager_set_callbacks(rtsp, on_rtsp_nalu, &cb_ctx, on_rtsp_decoded, &cb_ctx);
+    motion_set_callback(motion, on_motion_triggered, &cb_ctx);
+    recorder_set_clip_callback(recorder, on_clip_finalized, &cb_ctx);
+
+    CameraEntity *cams = (CameraEntity *)calloc(OMNI_MAX_CAMERAS, sizeof(CameraEntity));
+    int cam_n = cams ? db_get_cameras(db, cams, OMNI_MAX_CAMERAS) : 0;
+    for (int i = 0; i < cam_n; i++) rtsp_manager_sync_camera(rtsp, &cams[i]);
+    free(cams);
+    recorder_start_scheduler(recorder);
+
+    CameraNodeConfig ncfg;
+    db_get_node_config(db, &ncfg);
+    if (start_node || ncfg.role != NODE_ROLE_MASTER_NVR) {
+        if (camera_node_start(node)) {
+            printf("[NODE] RTSP Node listening on :%d%s (Control :%d)\n",
+                   ncfg.rtsp_port, ncfg.stream_path, ncfg.control_port);
+        }
+    }
+
+    hub_server_init(hub, db, rtsp, recorder, motion, node, uqueue);
+    if (tls_cert && tls_key) {
+        if (hub_server_enable_tls(hub, tls_cert, tls_key)) printf("[TLS] HTTPS/WSS enabled\n");
+        else fprintf(stderr, "[TLS] Failed to load %s / %s\n", tls_cert, tls_key);
+    }
+    if (!hub_server_start(hub)) {
+        fprintf(stderr, "Failed to bind Hub server on port %d\n", hcfg.port);
+        return 1;
+    }
+
+    NetworkEndpoint eps[OMNI_MAX_ENDPOINTS];
+    int ep_n = omni_enumerate_endpoints(hcfg.port, hcfg.external_url, eps, OMNI_MAX_ENDPOINTS);
+    printf("============================================================\n");
+    printf(" OmniView RTSP Production Pure-C NVR v%s\n", OMNIRTSP_VERSION);
+    printf(" DB Engine : %s\n", db_using_sqlite(db) ? "SQLite3 (WAL mode)" : "In-Memory");
+    printf(" Recording : Crash-proof Fragmented MP4 (fMP4)\n");
+    printf(" Live Video: WebSocket fMP4 (MSE)%s\n", media_decoder_available() ? " + Native libav/JPEG" : "");
+    printf(" Protocol  : %s (16-thread bounded pool)\n", hub->tls_enabled ? "HTTPS/WSS" : "HTTP/WS");
+    printf(" Login     : %s / (default: omniview)\n", hcfg.username);
+    for (int i = 0; i < ep_n; i++) printf(" Web UI    : %s (%s)\n", eps[i].url, eps[i].interface_name);
+    printf("============================================================\n");
+    fflush(stdout);
+
+    while (g_keep_running && !hub->shutdown_requested) omni_sleep_ms(200);
+
+    printf("\n[SHUTDOWN] Stopping Hub, flushing fMP4 writers, draining upload queue...\n");
+    hub_server_destroy(hub);
+    camera_node_destroy(node);
+    recorder_destroy(recorder);
+    storage_queue_destroy(uqueue);
+    rtsp_manager_destroy(rtsp);
+    motion_destroy(motion);
+    db_destroy(db);
+    free(hub); free(uqueue); free(node); free(recorder); free(motion); free(rtsp); free(db);
+#ifdef OMNI_HAVE_LIBSSH2
+    libssh2_exit();
+#endif
+#ifdef OMNI_HAVE_LIBCURL
+    curl_global_cleanup();
+#endif
+    omni_platform_cleanup();
+    printf("[SHUTDOWN] Clean exit complete.\n");
+    return 0;
+}

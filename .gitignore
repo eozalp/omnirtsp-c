@@ -1,0 +1,21 @@
+# Binaries & build outputs
+omnirtsp
+omnirtsp.exe
+omnirtsp_tests
+omnirtsp_tests.exe
+build/
+*.o
+*.obj
+*.pdb
+*.ilk
+
+# Runtime data, logs, PIDs
+omniview_data/
+omniview.log
+omniview.pid
+test_omni_*
+*.db
+*.db-wal
+*.db-shm
+*.mp4
+*.jpg

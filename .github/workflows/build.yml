@@ -1,0 +1,49 @@
+name: Build & Test (Windows + Linux)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native C libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libsqlite3-dev libcurl4-openssl-dev libssl-dev libssh2-1-dev libturbojpeg0-dev libavcodec-dev libavformat-dev libswscale-dev libavdevice-dev libavutil-dev
+      - name: Build & Run Unit Tests
+        run: |
+          make
+          make test
+      - name: Upload Linux Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnirtsp-linux-x86_64
+          path: omnirtsp
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build (MSVC CMake)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+      - name: Run Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package Portable Windows Bundle
+        shell: pwsh
+        run: |
+          mkdir dist-win
+          Copy-Item build/Release/omnirtsp.exe dist-win/
+          Copy-Item START_OMNIVIEW.bat, STOP_OMNIVIEW.bat, INSTALL_WINDOWS_SERVICE.bat, UNINSTALL_WINDOWS_SERVICE.bat, README.md dist-win/
+      - name: Upload Windows Portable Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnirtsp-windows-x64-portable
+          path: dist-win/
