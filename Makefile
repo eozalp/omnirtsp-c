@@ -18,7 +18,8 @@ CORE_SRC = \
 	src/camera_node.c \
 	src/hub_server.c \
 	src/hub_ui.c \
-	src/desktop_dock.c
+	src/desktop_dock.c \
+	src/qr_svg.c
 
 # Auto-detect native production C libraries via pkg-config
 ifeq ($(shell pkg-config --exists sqlite3 2>/dev/null && echo yes),yes)

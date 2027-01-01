@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set CORE=src\platform.c src\crypto.c src\json_util.c src\db.c src\mp4_muxer.c src\media_decoder.c src\rtsp_client.c src\motion.c src\discovery.c src\onvif_ptz.c src\recorder.c src\timeline.c src\storage_sync.c src\camera_node.c src\hub_server.c src\hub_ui.c src\desktop_dock.c
+set CORE=src\platform.c src\crypto.c src\json_util.c src\db.c src\mp4_muxer.c src\media_decoder.c src\rtsp_client.c src\motion.c src\discovery.c src\onvif_ptz.c src\recorder.c src\timeline.c src\storage_sync.c src\camera_node.c src\hub_server.c src\hub_ui.c src\desktop_dock.c src\qr_svg.c
 
 where cmake >nul 2>&1
 if %ERRORLEVEL%==0 (

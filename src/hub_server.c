@@ -1,5 +1,6 @@
 #include "hub_server.h"
 #include "hub_ui.h"
+#include "qr_svg.h"
 #include "crypto.h"
 #include "json_util.h"
 #include "discovery.h"
@@ -1183,6 +1184,41 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         char out[128];
         snprintf(out, sizeof(out), "{\"ok\":true,\"started\":%d,\"total\":%d}", started, cn);
         send_json(&conn, 200, out);
+    }
+    else if (strcmp(path, "/api/qr.svg") == 0 && strcmp(method, "GET") == 0) {
+        char text[256] = {0};
+        const char *q = strstr(raw_path, "text=");
+        if (q) {
+            q += 5;
+            size_t di = 0;
+            while (*q && *q != '&' && di + 1 < sizeof(text)) {
+                if (*q == '%' && isxdigit((unsigned char)q[1]) && isxdigit((unsigned char)q[2])) {
+                    char hx[3] = { q[1], q[2], 0 };
+                    text[di++] = (char)strtol(hx, NULL, 16);
+                    q += 3;
+                } else if (*q == '+') { text[di++] = ' '; q++; }
+                else { text[di++] = *q++; }
+            }
+            text[di] = '\0';
+        }
+        if (!text[0]) {
+            NetworkEndpoint eps[OMNI_MAX_ENDPOINTS];
+            int ep_n = omni_enumerate_endpoints(hcfg.port, hcfg.external_url, eps, OMNI_MAX_ENDPOINTS);
+            if (ep_n > 0) {
+                int pick = 0;
+                for (int i = 0; i < ep_n; i++) if (eps[i].kind == ENDPOINT_WIFI_LAN) { pick = i; break; }
+                omni_strlcpy(text, eps[pick].url, sizeof(text));
+            }
+            else snprintf(text, sizeof(text), "http://127.0.0.1:%d", hcfg.port);
+        }
+        size_t slen = 0;
+        char *svg = omni_qr_generate_svg(text, &slen);
+        if (svg) {
+            send_http_response(&conn, 200, "OK", "image/svg+xml", "Cache-Control: no-store\r\n", svg, slen);
+            free(svg);
+        } else {
+            send_json(&conn, 400, "{\"error\":\"QR failed\"}");
+        }
     }
     else if (strcmp(path, "/api/shutdown") == 0 && strcmp(method, "POST") == 0) {
         send_json(&conn, 200, "{\"ok\":true,\"message\":\"Flushing fMP4 writers and shutting down...\"}");

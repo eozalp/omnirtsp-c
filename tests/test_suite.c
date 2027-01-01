@@ -13,6 +13,7 @@
 #include "storage_sync.h"
 #include "camera_node.h"
 #include "hub_server.h"
+#include "qr_svg.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,6 +262,13 @@ static void test_timeline_schedule_thermal_and_hub(void) {
     }
     free(hevc_init);
     ASSERT_TRUE(has_hvc1 && has_hvcc, "H.265 HEVC fMP4 init segment contains hvc1 + hvcC");
+
+    /* 6. Offline QR Code SVG generator */
+    size_t qr_len = 0;
+    char *qr = omni_qr_generate_svg("http://192.168.1.125:8088", &qr_len);
+    ASSERT_TRUE(qr != NULL && qr_len > 200 && strstr(qr, "<svg") != NULL && strstr(qr, "viewBox='0 0 33 33'") != NULL,
+                "Offline QR Code SVG generation (V2 25+8=33)");
+    free(qr);
 
     char exe_p[512] = {0};
     omni_get_executable_path(exe_p, sizeof(exe_p));

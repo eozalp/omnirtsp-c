@@ -22,6 +22,7 @@ set(CORE_SOURCES
     src/hub_server.c
     src/hub_ui.c
     src/desktop_dock.c
+    src/qr_svg.c
 )
 
 add_executable(omnirtsp ${CORE_SOURCES} src/main.c)
