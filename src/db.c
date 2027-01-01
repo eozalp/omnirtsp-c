@@ -98,6 +98,8 @@ bool db_using_sqlite(const OmniDatabase *db) {
 static const char *SQL_SCHEMA =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA synchronous=NORMAL;"
+    "PRAGMA cache_size=-2000;"
+    "PRAGMA temp_store=MEMORY;"
     "PRAGMA busy_timeout=5000;"
     "CREATE TABLE IF NOT EXISTS cameras ("
     " id TEXT PRIMARY KEY, name TEXT, rtsp_url TEXT, username TEXT, password TEXT,"
@@ -282,6 +284,11 @@ bool db_init(OmniDatabase *db, const char *data_dir) {
     }
     if (db->sql) { sqlite3_close(db->sql); db->sql = NULL; }
 #endif
+    /* Allocate in-memory fallback arrays ONLY when SQLite3 is not active */
+    db->cameras   = (CameraEntity *)calloc(OMNI_MAX_CAMERAS, sizeof(CameraEntity));
+    db->clips     = (RecordedClipEntity *)calloc(OMNI_MAX_CLIPS, sizeof(RecordedClipEntity));
+    db->alerts    = (MotionAlertEntity *)calloc(OMNI_MAX_ALERTS, sizeof(MotionAlertEntity));
+    db->schedules = (RecordingScheduleEntity *)calloc(OMNI_MAX_SCHEDULES, sizeof(RecordingScheduleEntity));
     return true;
 }
 
@@ -292,6 +299,10 @@ void db_destroy(OmniDatabase *db) {
         db->sql = NULL;
     }
 #endif
+    free(db->cameras);   db->cameras = NULL;
+    free(db->clips);     db->clips = NULL;
+    free(db->alerts);    db->alerts = NULL;
+    free(db->schedules); db->schedules = NULL;
     omni_mutex_destroy(&db->lock);
 }
 

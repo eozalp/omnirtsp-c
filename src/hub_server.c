@@ -335,21 +335,30 @@ static void *detached_stream_worker(void *arg) {
             bool got_keyframe = false;
             int64_t wait_start = omni_monotonic_ms();
             int idle_secs = 0;
+            int frame_tick = 0;
+            /* Single reusable TX buffer with 10-byte WS header headroom -> 0 malloc/free & 1 send() per frame! */
+            uint8_t *tx_buf = NULL;
+            size_t tx_cap = 0;
             while (ok && srv->running) {
-                if (!ws_drain_client_frames(&conn)) break;
-                uint8_t *seg = NULL; size_t seg_len = 0; bool is_key = false;
-                /* Zero-sleep condvar wait: wakes in <0.1ms per frame, 0 dropped P-frames! */
-                if (rtsp_manager_wait_fmp4_segment(srv->rtsp, da->cam_id, &last_seq,
-                                                   &is_key, &seg, &seg_len, 1000)) {
+                if ((frame_tick++ & 15) == 0 && !ws_drain_client_frames(&conn)) break;
+                size_t seg_len = 0; bool is_key = false;
+                if (rtsp_manager_wait_fmp4_into(srv->rtsp, da->cam_id, &last_seq,
+                                                &is_key, &tx_buf, &tx_cap, 10, &seg_len, 1000)) {
                     if (!got_keyframe && !is_key && (omni_monotonic_ms() - wait_start) < 2500) {
-                        free(seg);
                         continue;
                     }
                     got_keyframe = true;
-                    ok = ws_send_binary(&conn, seg, seg_len);
-                    free(seg);
+                    /* Prepend RFC 6455 header directly before payload at offset 10 for single-syscall send() */
+                    size_t hlen = (seg_len < 126) ? 2 : (seg_len < 65536 ? 4 : 10);
+                    uint8_t *p = tx_buf + (10 - hlen);
+                    p[0] = 0x82;
+                    if (hlen == 2) { p[1] = (uint8_t)seg_len; }
+                    else if (hlen == 4) { p[1] = 126; p[2] = (uint8_t)(seg_len >> 8); p[3] = (uint8_t)(seg_len & 0xFF); }
+                    else { p[1] = 127; for (int i = 0; i < 8; i++) p[2 + i] = (uint8_t)((uint64_t)seg_len >> ((7 - i) * 8)); }
+                    ok = conn_send_all(&conn, p, hlen + seg_len) >= 0;
                     idle_secs = 0;
                 } else {
+                    if (!ws_drain_client_frames(&conn)) break;
                     if (++idle_secs >= 15) {
                         uint8_t ping[2] = { 0x89, 0x00 };
                         if (conn_send_all(&conn, ping, 2) < 0) break;
@@ -357,6 +366,7 @@ static void *detached_stream_worker(void *arg) {
                     }
                 }
             }
+            free(tx_buf);
 ws_done: ;
         }
     } else {
@@ -452,7 +462,7 @@ static void stream_clip_file(HubConn *c, const char *file_path, const char *rang
     fclose(f);
 }
 
-static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, const char *client_ip) {
+static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, const char *client_ip, char *req) {
     omni_mutex_lock(&srv->lock);
     srv->active_connections++;
     omni_mutex_unlock(&srv->lock);
@@ -478,7 +488,6 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         goto cleanup;
     }
 
-    char *req = (char *)malloc(32768);
     if (!req) goto cleanup;
 
     for (int ka_iter = 0; ka_iter < 64 && srv->running; ka_iter++) {
@@ -540,8 +549,19 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         if (client_wants_close) break; continue;
     }
     if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
-        const char *html = hub_ui_get_html();
-        send_http_response(&conn, 200, "OK", "text/html; charset=utf-8", NULL, html, strlen(html));
+        static const char *UI_ETAG = "\"omniview-" OMNIRTSP_VERSION "\"";
+        char inm[64] = {0};
+        if (extract_header(req, "If-None-Match", inm, sizeof(inm)) && strstr(inm, UI_ETAG)) {
+            send_http_response(&conn, 304, "Not Modified", "text/html; charset=utf-8",
+                               "ETag: \"omniview-" OMNIRTSP_VERSION "\"\r\n", NULL, 0);
+        } else {
+            static size_t cached_html_len = 0;
+            const char *html = hub_ui_get_html();
+            if (!cached_html_len) cached_html_len = strlen(html);
+            send_http_response(&conn, 200, "OK", "text/html; charset=utf-8",
+                               "ETag: \"omniview-" OMNIRTSP_VERSION "\"\r\nCache-Control: no-cache\r\n",
+                               html, cached_html_len);
+        }
         if (client_wants_close) break; continue;
     }
     if (strcmp(path, "/api/login") == 0 && strcmp(method, "POST") == 0) {
@@ -594,11 +614,10 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             free(req); goto cleanup;
         }
         if (spawn_detached_stream(srv, &conn, path + 12, ws_key, true)) {
-            free(req);
-            return; /* ownership transferred to detached stream thread */
+            return; /* ownership of conn transferred; req belongs to pool worker */
         }
         send_json(&conn, 503, "{\"error\":\"Too many streams\"}");
-        free(req); goto cleanup;
+        goto ka_done;
     }
 
     /* GET /api/status (endpoints cached 30s to eliminate adapter enum overhead on 5s poll) */
@@ -757,7 +776,6 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             }
         } else if (slash && strcmp(slash, "/mjpeg") == 0) {
             if (spawn_detached_stream(srv, &conn, cam_id, NULL, false)) {
-                free(req);
                 return; /* ownership transferred to detached stream thread */
             }
             send_json(&conn, 503, "{\"error\":\"Too many streams\"}");
@@ -1279,7 +1297,6 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
     } /* end HTTP/1.1 keep-alive loop */
 
 ka_done:
-    free(req);
 cleanup:
 #ifdef OMNI_HAVE_OPENSSL
     if (conn.ssl) { SSL_shutdown(conn.ssl); SSL_free(conn.ssl); }
@@ -1290,9 +1307,10 @@ cleanup:
     omni_mutex_unlock(&srv->lock);
 }
 
-/* Bounded worker pool thread (zero-CPU idle wait via condition variable) */
+/* Bounded worker pool thread (zero-CPU idle wait + per-worker reusable 32KB request buffer) */
 static void *hub_pool_worker(void *arg) {
     RemoteHubServer *srv = (RemoteHubServer *)arg;
+    char *req_buf = (char *)malloc(32768);
     for (;;) {
         HubQueuedJob job;
         omni_mutex_lock(&srv->lock);
@@ -1308,8 +1326,9 @@ static void *hub_pool_worker(void *arg) {
         srv->q_count--;
         omni_mutex_unlock(&srv->lock);
 
-        handle_client_connection(srv, job.sock, job.client_ip);
+        handle_client_connection(srv, job.sock, job.client_ip, req_buf);
     }
+    free(req_buf);
     return NULL;
 }
 

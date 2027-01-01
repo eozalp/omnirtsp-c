@@ -719,9 +719,16 @@ bool storage_upload_clip(OmniDatabase *db, const CloudConfigEntity *cfg,
 /* ==================== ASYNC UPLOAD QUEUE ==================== */
 static void *upload_queue_worker(void *arg) {
     StorageUploadQueue *q = (StorageUploadQueue *)arg;
-    while (q->running) {
+    for (;;) {
         char cid[64] = {0};
         omni_mutex_lock(&q->lock);
+        while (q->running && q->count == 0) {
+            omni_cond_wait(&q->cond, &q->lock);
+        }
+        if (!q->running && q->count == 0) {
+            omni_mutex_unlock(&q->lock);
+            break;
+        }
         if (q->count > 0) {
             omni_strlcpy(cid, q->clip_ids[q->head], sizeof(cid));
             q->head = (q->head + 1) % STORAGE_QUEUE_MAX;
@@ -741,8 +748,6 @@ static void *upload_queue_worker(void *arg) {
                     for (int w = 0; w < (a + 1) * 15 && q->running; w++) omni_sleep_ms(100);
                 }
             }
-        } else {
-            omni_sleep_ms(200);
         }
     }
     return NULL;
@@ -752,13 +757,18 @@ void storage_queue_init(StorageUploadQueue *q, OmniDatabase *db) {
     memset(q, 0, sizeof(*q));
     q->db = db;
     omni_mutex_init(&q->lock);
+    omni_cond_init(&q->cond);
     q->running = true;
     if (omni_thread_create(&q->worker, upload_queue_worker, q)) q->started = true;
 }
 
 void storage_queue_destroy(StorageUploadQueue *q) {
+    omni_mutex_lock(&q->lock);
     q->running = false;
+    omni_cond_broadcast(&q->cond);
+    omni_mutex_unlock(&q->lock);
     if (q->started) { omni_thread_join(q->worker); q->started = false; }
+    omni_cond_destroy(&q->cond);
     omni_mutex_destroy(&q->lock);
 }
 
@@ -769,6 +779,7 @@ bool storage_queue_enqueue(StorageUploadQueue *q, const char *clip_id) {
     omni_strlcpy(q->clip_ids[q->tail], clip_id, sizeof(q->clip_ids[q->tail]));
     q->tail = (q->tail + 1) % STORAGE_QUEUE_MAX;
     q->count++;
+    omni_cond_signal(&q->cond);
     omni_mutex_unlock(&q->lock);
     return true;
 }

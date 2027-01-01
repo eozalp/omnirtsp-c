@@ -106,6 +106,11 @@ bool rtsp_manager_capture_jpeg(RtspStreamManager *mgr, const char *camera_id,
 bool rtsp_manager_wait_fmp4_segment(RtspStreamManager *mgr, const char *camera_id,
                                     uint32_t *in_out_seq, bool *out_is_keyframe,
                                     uint8_t **out_buf, size_t *out_len, int timeout_ms);
+/* Zero-malloc-per-frame variant: copies fMP4 payload into caller-owned reusable buffer at offset headroom */
+bool rtsp_manager_wait_fmp4_into(RtspStreamManager *mgr, const char *camera_id,
+                                 uint32_t *in_out_seq, bool *out_is_keyframe,
+                                 uint8_t **io_buf, size_t *io_cap, size_t headroom,
+                                 size_t *out_len, int timeout_ms);
 /* Non-blocking compatibility wrapper */
 bool rtsp_manager_get_fmp4_segment(RtspStreamManager *mgr, const char *camera_id,
                                    uint32_t *in_out_seq, bool *out_is_keyframe,

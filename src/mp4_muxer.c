@@ -257,8 +257,11 @@ uint8_t *fmp4_build_init_segment_hevc(uint32_t width, uint32_t height,
 static uint8_t *fmp4_build_fragment_multi(uint32_t seq_num, uint64_t base_decode_time,
                                           const Fmp4PendingSample *samples, size_t count,
                                           size_t *out_len) {
+    /* Exact upfront allocation: 1 single malloc, ZERO reallocs per frame! */
+    size_t est = 144 + count * 16;
+    for (size_t i = 0; i < count; i++) est += samples[i].size;
     ByteBuf b;
-    bb_init(&b, 2048);
+    bb_init(&b, est);
 
     size_t moof = bb_box_begin(&b, "moof");
 

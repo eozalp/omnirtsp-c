@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Iinclude -Isrc
+CFLAGS ?= -std=c11 -O3 -Wall -Wextra -ffunction-sections -fdata-sections -Iinclude -Isrc
 
 CORE_SRC = \
 	src/platform.c \
@@ -50,12 +50,12 @@ endif
 ifeq ($(OS),Windows_NT)
 	TARGET = omnirtsp.exe
 	TEST_TARGET = omnirtsp_tests.exe
-	LDFLAGS += -lws2_32 -liphlpapi -ladvapi32 -lmpr -lshell32 -luser32 -lgdi32
+	LDFLAGS += -Wl,--gc-sections -s -lws2_32 -liphlpapi -ladvapi32 -lmpr -lshell32 -luser32 -lgdi32
 else
 	TARGET = omnirtsp
 	TEST_TARGET = omnirtsp_tests
 	CFLAGS += -D_GNU_SOURCE -D_DEFAULT_SOURCE
-	LDFLAGS += -lpthread -lm
+	LDFLAGS += -Wl,--gc-sections -s -lpthread -lm
 endif
 
 all: $(TARGET)

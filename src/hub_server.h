@@ -17,7 +17,7 @@
 
 #define HUB_MAX_SESSIONS 64
 #define HUB_MAX_RATELIMIT 64
-#define HUB_POOL_WORKERS 32
+#define HUB_POOL_WORKERS 8
 #define HUB_POOL_QUEUE_CAP 128
 
 typedef struct {

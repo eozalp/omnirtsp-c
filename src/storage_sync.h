@@ -9,6 +9,7 @@
 typedef struct {
     OmniDatabase *db;
     omni_mutex_t lock;
+    omni_cond_t cond;
     omni_thread_t worker;
     volatile bool running;
     bool started;

@@ -20,17 +20,17 @@ typedef struct {
     sqlite3 *sql;
 #endif
 
-    /* In-memory cache / fallback when built without SQLite3 */
-    CameraEntity cameras[OMNI_MAX_CAMERAS];
+    /* Lazy-allocated in-memory fallback ONLY used when SQLite3 is unavailable (saves ~3.5MB RAM!) */
+    CameraEntity *cameras;
     int camera_count;
 
-    RecordedClipEntity clips[OMNI_MAX_CLIPS];
+    RecordedClipEntity *clips;
     int clip_count;
 
-    MotionAlertEntity alerts[OMNI_MAX_ALERTS];
+    MotionAlertEntity *alerts;
     int alert_count;
 
-    RecordingScheduleEntity schedules[OMNI_MAX_SCHEDULES];
+    RecordingScheduleEntity *schedules;
     int schedule_count;
 
     CloudConfigEntity cloud;
