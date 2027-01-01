@@ -70,22 +70,43 @@ static void build_rtsp_auth_header(const char *method, const char *uri,
                                    char *out_hdr, size_t out_cap) {
     out_hdr[0] = '\0';
     if (!user || !user[0]) return;
-    if (www_auth && omni_strcasestr(www_auth, "Digest")) {
-        char realm[128] = {0}, nonce[128] = {0};
-        const char *r = omni_strcasestr(www_auth, "realm=\"");
+    const char *dig = www_auth ? omni_strcasestr(www_auth, "Digest") : NULL;
+    if (dig) {
+        char realm[128] = {0}, nonce[128] = {0}, opaque[128] = {0}, qop[64] = {0};
+        const char *r = omni_strcasestr(dig, "realm=\"");
         if (r) { r += 7; const char *e = strchr(r, '\"'); if (e && (size_t)(e - r) < sizeof(realm)) memcpy(realm, r, (size_t)(e - r)); }
-        const char *n = omni_strcasestr(www_auth, "nonce=\"");
+        const char *n = omni_strcasestr(dig, "nonce=\"");
         if (n) { n += 7; const char *e = strchr(n, '\"'); if (e && (size_t)(e - n) < sizeof(nonce)) memcpy(nonce, n, (size_t)(e - n)); }
-        char a1_in[384], a2_in[384], resp_in[384], ha1[33], ha2[33], resp[33];
+        const char *op = omni_strcasestr(dig, "opaque=\"");
+        if (op) { op += 8; const char *e = strchr(op, '\"'); if (e && (size_t)(e - op) < sizeof(opaque)) memcpy(opaque, op, (size_t)(e - op)); }
+        const char *qp = omni_strcasestr(dig, "qop=\"");
+        if (qp) { qp += 5; const char *e = strchr(qp, '\"'); if (e && (size_t)(e - qp) < sizeof(qop)) memcpy(qop, qp, (size_t)(e - qp)); }
+
+        char a1_in[384], a2_in[384], resp_in[512], ha1[33], ha2[33], resp[33];
         snprintf(a1_in, sizeof(a1_in), "%s:%s:%s", user, realm, pass ? pass : "");
         omni_md5_hex((const uint8_t *)a1_in, strlen(a1_in), ha1);
         snprintf(a2_in, sizeof(a2_in), "%s:%s", method, uri);
         omni_md5_hex((const uint8_t *)a2_in, strlen(a2_in), ha2);
-        snprintf(resp_in, sizeof(resp_in), "%s:%s:%s", ha1, nonce, ha2);
-        omni_md5_hex((const uint8_t *)resp_in, strlen(resp_in), resp);
-        snprintf(out_hdr, out_cap,
-                 "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\"\r\n",
-                 user, realm, nonce, uri, resp);
+
+        bool use_qop_auth = (qop[0] && omni_strcasestr(qop, "auth") != NULL);
+        char op_part[160] = {0};
+        if (opaque[0]) snprintf(op_part, sizeof(op_part), ", opaque=\"%s\"", opaque);
+
+        if (use_qop_auth) {
+            const char *nc = "00000001";
+            const char *cnonce = "0a4f113b";
+            snprintf(resp_in, sizeof(resp_in), "%s:%s:%s:%s:auth:%s", ha1, nonce, nc, cnonce, ha2);
+            omni_md5_hex((const uint8_t *)resp_in, strlen(resp_in), resp);
+            snprintf(out_hdr, out_cap,
+                     "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", qop=auth, nc=%s, cnonce=\"%s\", response=\"%s\"%s\r\n",
+                     user, realm, nonce, uri, nc, cnonce, resp, op_part);
+        } else {
+            snprintf(resp_in, sizeof(resp_in), "%s:%s:%s", ha1, nonce, ha2);
+            omni_md5_hex((const uint8_t *)resp_in, strlen(resp_in), resp);
+            snprintf(out_hdr, out_cap,
+                     "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\"%s\r\n",
+                     user, realm, nonce, uri, resp, op_part);
+        }
     } else {
         char raw[260], b64[400];
         snprintf(raw, sizeof(raw), "%s:%s", user, pass ? pass : "");
@@ -119,10 +140,20 @@ static int rtsp_exchange(omni_socket_t s, const char *req,
             hdr_buf[hpos] = '\0';
         }
     }
-    if (content_len > 0 && body_buf && body_cap > 1) {
-        size_t to_read = (size_t)content_len;
-        if (to_read >= body_cap) to_read = body_cap - 1;
-        if (omni_socket_recv_exact(s, body_buf, to_read) > 0) body_buf[to_read] = '\0';
+    if (content_len > 0) {
+        size_t rem = (size_t)content_len;
+        if (body_buf && body_cap > 1) {
+            size_t to_read = rem < (body_cap - 1) ? rem : (body_cap - 1);
+            if (omni_socket_recv_exact(s, body_buf, to_read) > 0) body_buf[to_read] = '\0';
+            rem -= to_read;
+        }
+        /* Always drain any remaining Content-Length bytes so the next RTSP response stays aligned */
+        uint8_t drain[512];
+        while (rem > 0) {
+            size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
+            if (omni_socket_recv_exact(s, drain, chunk) <= 0) break;
+            rem -= chunk;
+        }
     }
     return status;
 }
@@ -130,6 +161,7 @@ static int rtsp_exchange(omni_socket_t s, const char *req,
 static bool extract_header_value(const char *headers, const char *name, char *out, size_t out_cap) {
     size_t nlen = strlen(name);
     const char *p = headers;
+    bool found = false;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t llen = eol ? (size_t)(eol - p) : strlen(p);
@@ -138,14 +170,20 @@ static bool extract_header_value(const char *headers, const char *name, char *ou
             while (*v == ' ' || *v == '\t') v++;
             size_t vlen = (size_t)((p + llen) - v);
             if (vlen >= out_cap) vlen = out_cap - 1;
-            memcpy(out, v, vlen);
-            out[vlen] = '\0';
-            return true;
+            /* When multiple WWW-Authenticate headers exist (Basic + Digest), prefer Digest */
+            if (!found || (omni_strcasecmp(name, "WWW-Authenticate") == 0 && omni_strcasestr(v, "Digest") != NULL)) {
+                memcpy(out, v, vlen);
+                out[vlen] = '\0';
+                found = true;
+                if (omni_strcasecmp(name, "WWW-Authenticate") != 0 || omni_strcasestr(out, "Digest") != NULL) {
+                    return true;
+                }
+            }
         }
         if (!eol) break;
         p = eol + 1;
     }
-    return false;
+    return found;
 }
 
 static void parse_sdp_info(const char *sdp, RtspCameraStream *st, char *track_ctrl, size_t ctrl_cap) {
@@ -353,6 +391,12 @@ static void process_rtp_packet(RtspCameraStream *st, const uint8_t *pkt, size_t 
                                uint8_t *fu_buf, size_t *fu_len, bool *fu_active,
                                int *frames_in_sec) {
     if (plen <= 12) return;
+    /* Strip RFC 3550 RTP padding bytes if P-bit is set (prevents corrupted trailing NALU bytes in MSE) */
+    if (pkt[0] & 0x20) {
+        uint8_t pad = pkt[plen - 1];
+        if (pad == 0 || (size_t)pad + 12 >= plen) return;
+        plen -= pad;
+    }
     uint32_t rtp_ts = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) |
                       ((uint32_t)pkt[6] << 8)  | (uint32_t)pkt[7];
     size_t hdr_len = 12 + (size_t)(pkt[0] & 0x0F) * 4;
@@ -515,21 +559,39 @@ static omni_socket_t bind_udp_rtp_pair(int *out_rtp_port, omni_socket_t *out_rtc
     return OMNI_INVALID_SOCKET;
 }
 
+static void rtsp_interrupt_sockets_locked(RtspCameraStream *st) {
+#ifdef _WIN32
+    if (st->active_sock != OMNI_INVALID_SOCKET) shutdown(st->active_sock, SD_BOTH);
+    if (st->active_udp_sock != OMNI_INVALID_SOCKET) shutdown(st->active_udp_sock, SD_BOTH);
+#else
+    if (st->active_sock != OMNI_INVALID_SOCKET) shutdown(st->active_sock, SHUT_RDWR);
+    if (st->active_udp_sock != OMNI_INVALID_SOCKET) shutdown(st->active_udp_sock, SHUT_RDWR);
+#endif
+    omni_cond_broadcast(&st->fmp4_cond);
+}
+
+static void rtsp_sleep_cancelable(RtspCameraStream *st, int ms) {
+    omni_mutex_lock(&st->lock);
+    if (st->running) omni_cond_timedwait(&st->fmp4_cond, &st->lock, ms);
+    omni_mutex_unlock(&st->lock);
+}
+
 static void *rtsp_stream_worker(void *arg) {
     RtspCameraStream *st = (RtspCameraStream *)arg;
     uint8_t *fu_buf = (uint8_t *)malloc(512 * 1024);
+    char *sdp = (char *)malloc(8192);
     size_t fu_len = 0;
     bool fu_active = false;
     st->decoder = media_decoder_create(false);
 
-    while (st->running) {
+    while (st->running && sdp) {
         RtspParsedUrl u;
         if (!rtsp_parse_url(st->camera.rtsp_url, &u)) {
             omni_mutex_lock(&st->lock);
             st->telemetry.has_error = true;
             omni_strlcpy(st->telemetry.error_message, "Invalid RTSP URL", sizeof(st->telemetry.error_message));
             omni_mutex_unlock(&st->lock);
-            omni_sleep_ms(3000);
+            rtsp_sleep_cancelable(st, 3000);
             continue;
         }
         const char *user = st->camera.username[0] ? st->camera.username : u.user;
@@ -540,98 +602,152 @@ static void *rtsp_stream_worker(void *arg) {
         st->telemetry.is_live = false;
         omni_mutex_unlock(&st->lock);
 
-        omni_socket_t sock = omni_tcp_connect(u.host, u.port, 5000);
+        omni_socket_t sock = omni_tcp_connect_cancelable(u.host, u.port, 3500, &st->running);
         if (sock == OMNI_INVALID_SOCKET) {
             omni_mutex_lock(&st->lock);
             st->telemetry.has_error = true;
             omni_strlcpy(st->telemetry.error_message, "Connection failed", sizeof(st->telemetry.error_message));
             omni_mutex_unlock(&st->lock);
-            for (int w = 0; w < 30 && st->running; w++) omni_sleep_ms(100);
+            rtsp_sleep_cancelable(st, 3000);
             continue;
+        }
+        omni_mutex_lock(&st->lock);
+        st->active_sock = sock;
+        omni_mutex_unlock(&st->lock);
+        if (!st->running) {
+            omni_mutex_lock(&st->lock); st->active_sock = OMNI_INVALID_SOCKET; omni_mutex_unlock(&st->lock);
+            omni_socket_close(sock);
+            break;
         }
 
         char clean_uri[600];
         snprintf(clean_uri, sizeof(clean_uri), "rtsp://%s:%d%s", u.host, u.port, u.path);
-        char req[1024], hdrs[2048], sdp[4096], www_auth[512] = {0}, auth_hdr[512] = {0};
+        char req[1024], hdrs[2048], www_auth[512] = {0}, auth_hdr[512] = {0};
         int cseq = 1;
 
         snprintf(req, sizeof(req),
-                 "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\nAccept: application/sdp\r\nUser-Agent: OmniView-C/1.0\r\n\r\n",
+                 "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\nAccept: application/sdp\r\nUser-Agent: OmniView-C/1.4\r\n\r\n",
                  clean_uri, cseq++);
-        int status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), sdp, sizeof(sdp));
+        int status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), sdp, 8192);
         if (status == 401 && user[0]) {
             extract_header_value(hdrs, "WWW-Authenticate", www_auth, sizeof(www_auth));
             build_rtsp_auth_header("DESCRIBE", clean_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
             snprintf(req, sizeof(req),
-                     "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\nAccept: application/sdp\r\n%sUser-Agent: OmniView-C/1.0\r\n\r\n",
+                     "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\nAccept: application/sdp\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
                      clean_uri, cseq++, auth_hdr);
-            status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), sdp, sizeof(sdp));
+            status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), sdp, 8192);
         }
 
         if (status != 200) {
-            omni_socket_close(sock);
             omni_mutex_lock(&st->lock);
+            st->active_sock = OMNI_INVALID_SOCKET;
             st->telemetry.has_error = true;
-            snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "DESCRIBE failed (%d)", status);
+            if (status == 401) omni_strlcpy(st->telemetry.error_message, "Auth failed (401)", sizeof(st->telemetry.error_message));
+            else snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "DESCRIBE failed (%d)", status);
             omni_mutex_unlock(&st->lock);
-            for (int w = 0; w < 30 && st->running; w++) omni_sleep_ms(100);
+            omni_socket_close(sock);
+            rtsp_sleep_cancelable(st, 3000);
             continue;
         }
 
         char content_base[600] = {0};
         if (extract_header_value(hdrs, "Content-Base", content_base, sizeof(content_base))) {
             size_t cbl = strlen(content_base);
-            if (cbl > 0 && content_base[cbl - 1] == '/') content_base[cbl - 1] = '\0';
+            while (cbl > 0 && (content_base[cbl - 1] == '/' || content_base[cbl - 1] == ' ' || content_base[cbl - 1] == '\r')) {
+                content_base[--cbl] = '\0';
+            }
         }
         const char *base_uri = content_base[0] ? content_base : clean_uri;
 
         char track_ctrl[256];
         parse_sdp_info(sdp, st, track_ctrl, sizeof(track_ctrl));
+        /* Trim trailing whitespace from track_ctrl */
+        size_t tcl = strlen(track_ctrl);
+        while (tcl > 0 && (track_ctrl[tcl - 1] == ' ' || track_ctrl[tcl - 1] == '\r' || track_ctrl[tcl - 1] == '\n')) {
+            track_ctrl[--tcl] = '\0';
+        }
         if (st->is_hevc) {
             media_decoder_destroy(st->decoder);
             st->decoder = media_decoder_create(true);
         }
 
         char setup_uri[768];
-        if (strncmp(track_ctrl, "rtsp://", 7) == 0) omni_strlcpy(setup_uri, track_ctrl, sizeof(setup_uri));
-        else snprintf(setup_uri, sizeof(setup_uri), "%s/%s", base_uri, track_ctrl);
+        if (!track_ctrl[0] || strcmp(track_ctrl, "*") == 0) {
+            omni_strlcpy(setup_uri, base_uri, sizeof(setup_uri));
+        } else if (strncmp(track_ctrl, "rtsp://", 7) == 0) {
+            omni_strlcpy(setup_uri, track_ctrl, sizeof(setup_uri));
+        } else if (track_ctrl[0] == '/') {
+            snprintf(setup_uri, sizeof(setup_uri), "rtsp://%s:%d%s", u.host, u.port, track_ctrl);
+        } else {
+            snprintf(setup_uri, sizeof(setup_uri), "%s/%s", base_uri, track_ctrl);
+        }
 
         bool use_udp = (st->camera.transport == RTSP_TRANSPORT_UDP);
         omni_socket_t udp_rtp = OMNI_INVALID_SOCKET, udp_rtcp = OMNI_INVALID_SOCKET;
         int udp_port = 0;
+        uint8_t rtp_channel = 0;
 
         /* SETUP: try TCP interleaved first unless UDP explicitly requested; AUTO falls back to UDP */
         if (!use_udp) {
             build_rtsp_auth_header("SETUP", setup_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
             snprintf(req, sizeof(req),
-                     "SETUP %s RTSP/1.0\r\nCSeq: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n%sUser-Agent: OmniView-C/1.0\r\n\r\n",
+                     "SETUP %s RTSP/1.0\r\nCSeq: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
                      setup_uri, cseq++, auth_hdr);
             status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), NULL, 0);
-            if (status != 200 && st->camera.transport == RTSP_TRANSPORT_AUTO) {
+            if (status == 401 && user[0]) {
+                extract_header_value(hdrs, "WWW-Authenticate", www_auth, sizeof(www_auth));
+                build_rtsp_auth_header("SETUP", setup_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
+                snprintf(req, sizeof(req),
+                         "SETUP %s RTSP/1.0\r\nCSeq: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
+                         setup_uri, cseq++, auth_hdr);
+                status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), NULL, 0);
+            }
+            if (status == 200) {
+                char tr_hdr[256] = {0};
+                if (extract_header_value(hdrs, "Transport", tr_hdr, sizeof(tr_hdr))) {
+                    const char *il = omni_strcasestr(tr_hdr, "interleaved=");
+                    if (il) rtp_channel = (uint8_t)atoi(il + 12);
+                }
+            } else if (st->camera.transport == RTSP_TRANSPORT_AUTO) {
                 use_udp = true;
             }
         }
         if (use_udp) {
             udp_rtp = bind_udp_rtp_pair(&udp_port, &udp_rtcp);
             if (udp_rtp != OMNI_INVALID_SOCKET) {
+                omni_mutex_lock(&st->lock);
+                st->active_udp_sock = udp_rtp;
+                st->active_rtcp_sock = udp_rtcp;
+                omni_mutex_unlock(&st->lock);
                 build_rtsp_auth_header("SETUP", setup_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
                 snprintf(req, sizeof(req),
-                         "SETUP %s RTSP/1.0\r\nCSeq: %d\r\nTransport: RTP/AVP;unicast;client_port=%d-%d\r\n%sUser-Agent: OmniView-C/1.0\r\n\r\n",
+                         "SETUP %s RTSP/1.0\r\nCSeq: %d\r\nTransport: RTP/AVP;unicast;client_port=%d-%d\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
                          setup_uri, cseq++, udp_port, udp_port + 1, auth_hdr);
                 status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), NULL, 0);
+                if (status == 401 && user[0]) {
+                    extract_header_value(hdrs, "WWW-Authenticate", www_auth, sizeof(www_auth));
+                    build_rtsp_auth_header("SETUP", setup_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
+                    snprintf(req, sizeof(req),
+                             "SETUP %s RTSP/1.0\r\nCSeq: %d\r\nTransport: RTP/AVP;unicast;client_port=%d-%d\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
+                             setup_uri, cseq++, udp_port, udp_port + 1, auth_hdr);
+                    status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), NULL, 0);
+                }
             } else {
                 status = -1;
             }
         }
 
         if (status != 200) {
-            omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
-            omni_socket_close(sock);
             omni_mutex_lock(&st->lock);
+            st->active_sock = OMNI_INVALID_SOCKET;
+            st->active_udp_sock = OMNI_INVALID_SOCKET;
+            st->active_rtcp_sock = OMNI_INVALID_SOCKET;
             st->telemetry.has_error = true;
             snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "SETUP failed (%d)", status);
             omni_mutex_unlock(&st->lock);
-            for (int w = 0; w < 30 && st->running; w++) omni_sleep_ms(100);
+            omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
+            omni_socket_close(sock);
+            rtsp_sleep_cancelable(st, 3000);
             continue;
         }
 
@@ -642,13 +758,28 @@ static void *rtsp_stream_worker(void *arg) {
 
         build_rtsp_auth_header("PLAY", base_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
         snprintf(req, sizeof(req),
-                 "PLAY %s RTSP/1.0\r\nCSeq: %d\r\nSession: %s\r\nRange: npt=0.000-\r\n%sUser-Agent: OmniView-C/1.0\r\n\r\n",
+                 "PLAY %s RTSP/1.0\r\nCSeq: %d\r\nSession: %s\r\nRange: npt=0.000-\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
                  base_uri, cseq++, session_id, auth_hdr);
         status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), NULL, 0);
+        if (status == 401 && user[0]) {
+            extract_header_value(hdrs, "WWW-Authenticate", www_auth, sizeof(www_auth));
+            build_rtsp_auth_header("PLAY", base_uri, user, pass, www_auth, auth_hdr, sizeof(auth_hdr));
+            snprintf(req, sizeof(req),
+                     "PLAY %s RTSP/1.0\r\nCSeq: %d\r\nSession: %s\r\nRange: npt=0.000-\r\n%sUser-Agent: OmniView-C/1.4\r\n\r\n",
+                     base_uri, cseq++, session_id, auth_hdr);
+            status = rtsp_exchange(sock, req, hdrs, sizeof(hdrs), NULL, 0);
+        }
         if (status != 200) {
+            omni_mutex_lock(&st->lock);
+            st->active_sock = OMNI_INVALID_SOCKET;
+            st->active_udp_sock = OMNI_INVALID_SOCKET;
+            st->active_rtcp_sock = OMNI_INVALID_SOCKET;
+            st->telemetry.has_error = true;
+            snprintf(st->telemetry.error_message, sizeof(st->telemetry.error_message), "PLAY failed (%d)", status);
+            omni_mutex_unlock(&st->lock);
             omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
             omni_socket_close(sock);
-            for (int w = 0; w < 30 && st->running; w++) omni_sleep_ms(100);
+            rtsp_sleep_cancelable(st, 3000);
             continue;
         }
 
@@ -680,14 +811,13 @@ static void *rtsp_stream_worker(void *arg) {
                 if (ch < 0) break;
                 if (ch == 'R') {
                     /* Drain in-band RTSP/1.0 keep-alive response cleanly up to blank line (\r\n\r\n) */
-                    int prev = 0, nl_streak = 0;
+                    int nl_streak = 0;
                     while (nl_streak < 2) {
                         int c2 = tcpbuf_getc(&tb);
                         if (c2 < 0) { ch = -1; break; }
                         if (c2 == '\r') continue;
                         if (c2 == '\n') nl_streak++;
                         else nl_streak = 0;
-                        prev = c2; (void)prev;
                     }
                     if (ch < 0) break;
                     continue;
@@ -700,7 +830,7 @@ static void *rtsp_stream_worker(void *arg) {
                 if (plen == 0) continue;
                 if (!tcpbuf_read_exact(&tb, pkt, plen)) break;
                 bytes_in_sec += plen;
-                if (channel == 0) {
+                if (channel == rtp_channel) {
                     process_rtp_packet(st, pkt, plen, fu_buf, &fu_len, &fu_active, &frames_in_sec);
                 }
             }
@@ -724,21 +854,26 @@ static void *rtsp_stream_worker(void *arg) {
         free(rbuf);
         free(pkt);
 
-        snprintf(req, sizeof(req), "TEARDOWN %s RTSP/1.0\r\nCSeq: %d\r\nSession: %s\r\n\r\n",
-                 base_uri, cseq++, session_id);
-        omni_socket_send_all(sock, req, strlen(req));
-        omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
-        omni_socket_close(sock);
-
+        if (st->running) {
+            snprintf(req, sizeof(req), "TEARDOWN %s RTSP/1.0\r\nCSeq: %d\r\nSession: %s\r\n\r\n",
+                     base_uri, cseq++, session_id);
+            omni_socket_send_all(sock, req, strlen(req));
+        }
         omni_mutex_lock(&st->lock);
+        st->active_sock = OMNI_INVALID_SOCKET;
+        st->active_udp_sock = OMNI_INVALID_SOCKET;
+        st->active_rtcp_sock = OMNI_INVALID_SOCKET;
         st->telemetry.is_live = false;
         st->telemetry.fps = 0;
         st->telemetry.bitrate_kbps = 0;
         omni_mutex_unlock(&st->lock);
+        omni_socket_close(udp_rtp); omni_socket_close(udp_rtcp);
+        omni_socket_close(sock);
     }
 
     media_decoder_destroy(st->decoder);
     st->decoder = NULL;
+    free(sdp);
     free(fu_buf);
     return NULL;
 }
@@ -749,6 +884,9 @@ void rtsp_manager_init(RtspStreamManager *mgr) {
     for (int i = 0; i < OMNI_MAX_CAMERAS; i++) {
         omni_mutex_init(&mgr->streams[i].lock);
         omni_cond_init(&mgr->streams[i].fmp4_cond);
+        mgr->streams[i].active_sock = OMNI_INVALID_SOCKET;
+        mgr->streams[i].active_udp_sock = OMNI_INVALID_SOCKET;
+        mgr->streams[i].active_rtcp_sock = OMNI_INVALID_SOCKET;
     }
     mgr->has_ffmpeg = media_decoder_available() || omni_is_command_available("ffmpeg");
 }
@@ -821,12 +959,21 @@ void rtsp_manager_sync_camera(RtspStreamManager *mgr, const CameraEntity *cam) {
                             found->camera.transport != cam->transport ||
                             !cam->is_enabled;
         if (conn_changed) {
+            omni_mutex_lock(&found->lock);
             found->running = false;
+            rtsp_interrupt_sockets_locked(found);
+            omni_mutex_unlock(&found->lock);
             omni_thread_t old_t = found->thread;
             found->thread_started = false;
             omni_mutex_unlock(&mgr->lock);
             omni_thread_join(old_t);
             omni_mutex_lock(&mgr->lock);
+            omni_mutex_lock(&found->lock);
+            found->is_hevc = false;
+            found->vps_len = 0; found->sps_len = 0; found->pps_len = 0;
+            found->has_last_rtp_ts = false; found->last_fmp4_pts_ms = 0;
+            memset(&found->telemetry, 0, sizeof(found->telemetry));
+            omni_mutex_unlock(&found->lock);
         }
     }
     omni_mutex_lock(&found->lock);
@@ -850,7 +997,7 @@ void rtsp_manager_remove_camera(RtspStreamManager *mgr, const char *camera_id) {
             omni_mutex_lock(&st->lock);
             st->running = false;
             st->in_use = false;
-            omni_cond_broadcast(&st->fmp4_cond);
+            rtsp_interrupt_sockets_locked(st);
             omni_mutex_unlock(&st->lock);
             if (st->thread_started) {
                 omni_thread_t t = st->thread;
@@ -888,7 +1035,7 @@ void rtsp_manager_stop_all(RtspStreamManager *mgr) {
             omni_mutex_lock(&mgr->streams[i].lock);
             mgr->streams[i].running = false;
             mgr->streams[i].in_use = false;
-            omni_cond_broadcast(&mgr->streams[i].fmp4_cond);
+            rtsp_interrupt_sockets_locked(&mgr->streams[i]);
             omni_mutex_unlock(&mgr->streams[i].lock);
         }
     }

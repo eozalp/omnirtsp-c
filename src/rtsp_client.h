@@ -43,6 +43,11 @@ typedef struct {
     volatile bool running;
     bool thread_started;
 
+    /* Active sockets (protected by st->lock) so stop/edit interrupts blocking connect/recv in <1ms */
+    omni_socket_t active_sock;
+    omni_socket_t active_udp_sock;
+    omni_socket_t active_rtcp_sock;
+
     /* Latest cached VPS/SPS/PPS (H.264 + H.265 HEVC) */
     bool is_hevc;
     uint8_t vps[256];

@@ -314,8 +314,9 @@ bool omni_socket_set_nonblocking(omni_socket_t s, bool nb) {
 #endif
 }
 
-omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
+omni_socket_t omni_tcp_connect_cancelable(const char *host, int port, int timeout_ms, volatile bool *keep_running) {
     if (!host || port <= 0 || port > 65535) return OMNI_INVALID_SOCKET;
+    if (keep_running && !*keep_running) return OMNI_INVALID_SOCKET;
     struct addrinfo hints, *res = NULL, *rp = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -328,6 +329,7 @@ omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
 
     omni_socket_t sock = OMNI_INVALID_SOCKET;
     for (rp = res; rp != NULL; rp = rp->ai_next) {
+        if (keep_running && !*keep_running) break;
         sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock == OMNI_INVALID_SOCKET) continue;
 
@@ -337,6 +339,8 @@ omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
             omni_socket_set_nonblocking(sock, false);
             break;
         }
+        int rem_ms = timeout_ms > 0 ? timeout_ms : 5000;
+        bool connected = false;
 #ifdef _WIN32
         int err = WSAGetLastError();
         if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
@@ -344,16 +348,24 @@ omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
             sock = OMNI_INVALID_SOCKET;
             continue;
         }
-        fd_set wfds, efds;
-        FD_ZERO(&wfds); FD_ZERO(&efds);
-        FD_SET(sock, &wfds); FD_SET(sock, &efds);
-        struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
-        int sel = select(0, NULL, &wfds, &efds, &tv);
-        int so_err = 0; int len = sizeof(so_err);
-        if (sel > 0 && FD_ISSET(sock, &wfds) &&
-            getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &len) == 0 && so_err == 0) {
-            omni_socket_set_nonblocking(sock, false);
-            break;
+        while (rem_ms > 0 && (!keep_running || *keep_running)) {
+            int step = keep_running ? (rem_ms < 100 ? rem_ms : 100) : rem_ms;
+            fd_set wfds, efds;
+            FD_ZERO(&wfds); FD_ZERO(&efds);
+            FD_SET(sock, &wfds); FD_SET(sock, &efds);
+            struct timeval tv = { step / 1000, (step % 1000) * 1000 };
+            int sel = select(0, NULL, &wfds, &efds, &tv);
+            if (sel > 0) {
+                int so_err = 0; int len = sizeof(so_err);
+                if (FD_ISSET(sock, &wfds) &&
+                    getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &len) == 0 && so_err == 0) {
+                    connected = true;
+                }
+                break;
+            } else if (sel < 0) {
+                break;
+            }
+            rem_ms -= step;
         }
 #else
         if (errno != EINPROGRESS) {
@@ -361,17 +373,29 @@ omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
             sock = OMNI_INVALID_SOCKET;
             continue;
         }
-        struct pollfd pfd;
-        pfd.fd = sock;
-        pfd.events = POLLOUT;
-        int sel = poll(&pfd, 1, timeout_ms);
-        int so_err = 0; socklen_t len = sizeof(so_err);
-        if (sel > 0 && (pfd.revents & POLLOUT) &&
-            getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+        while (rem_ms > 0 && (!keep_running || *keep_running)) {
+            int step = keep_running ? (rem_ms < 100 ? rem_ms : 100) : rem_ms;
+            struct pollfd pfd;
+            pfd.fd = sock;
+            pfd.events = POLLOUT;
+            int sel = poll(&pfd, 1, step);
+            if (sel > 0) {
+                int so_err = 0; socklen_t len = sizeof(so_err);
+                if ((pfd.revents & POLLOUT) &&
+                    getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                    connected = true;
+                }
+                break;
+            } else if (sel < 0 && errno != EINTR) {
+                break;
+            }
+            rem_ms -= step;
+        }
+#endif
+        if (connected) {
             omni_socket_set_nonblocking(sock, false);
             break;
         }
-#endif
         omni_socket_close(sock);
         sock = OMNI_INVALID_SOCKET;
     }
@@ -382,6 +406,10 @@ omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
         omni_socket_tune_low_latency(sock, 524288, 0);
     }
     return sock;
+}
+
+omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms) {
+    return omni_tcp_connect_cancelable(host, port, timeout_ms, NULL);
 }
 
 omni_socket_t omni_tcp_listen(const char *bind_ip, int port, int backlog) {

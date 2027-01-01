@@ -70,6 +70,7 @@ bool omni_socket_set_timeout(omni_socket_t s, int recv_ms, int send_ms);
 bool omni_socket_set_nonblocking(omni_socket_t s, bool nb);
 void omni_socket_tune_low_latency(omni_socket_t s, int rcvbuf, int sndbuf);
 omni_socket_t omni_tcp_connect(const char *host, int port, int timeout_ms);
+omni_socket_t omni_tcp_connect_cancelable(const char *host, int port, int timeout_ms, volatile bool *keep_running);
 omni_socket_t omni_tcp_listen(const char *bind_ip, int port, int backlog);
 int omni_socket_send_all(omni_socket_t s, const void *data, size_t len);
 int omni_socket_recv_line(omni_socket_t s, char *buf, size_t max_len);

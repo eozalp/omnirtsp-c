@@ -86,7 +86,7 @@ static void send_http_response(HubConn *c, int code, const char *status_text,
                                const void *body, size_t body_len) {
     char hdr[2048];
     int hlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n%sConnection: keep-alive\r\nKeep-Alive: timeout=5, max=64\r\n\r\n",
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n%sConnection: keep-alive\r\nKeep-Alive: timeout=1, max=64\r\n\r\n",
         code, status_text, content_type, body_len, extra_hdrs ? extra_hdrs : "");
     /* Coalesce header + small JSON body into ONE single TCP packet! */
     if (body && body_len > 0 && (size_t)hlen + body_len <= sizeof(hdr)) {
@@ -310,16 +310,22 @@ static void *detached_stream_worker(void *arg) {
             bool is_hevc = false;
             uint8_t vps[256], sps[256], pps[256];
             size_t vlen = sizeof(vps), slen = sizeof(sps), plen = sizeof(pps);
-            /* Wait up to 3s for real camera SPS/PPS so browser MSE never gets mismatched fallback SPS */
-            for (int w = 0; w < 60 && srv->running; w++) {
+            /* Wait cleanly for real camera SPS/PPS (never send mismatched fallback SPS that poisons MSE!) */
+            int wait_ticks = 0;
+            while (srv->running) {
                 vlen = sizeof(vps); slen = sizeof(sps); plen = sizeof(pps);
                 rtsp_manager_get_hevc_info(srv->rtsp, da->cam_id, &is_hevc, vps, &vlen);
                 rtsp_manager_get_sps_pps(srv->rtsp, da->cam_id, sps, &slen, pps, &plen);
                 if (slen > 0 && plen > 0) break;
                 if (!ws_drain_client_frames(&conn)) { srv = NULL; break; }
+                if (++wait_ticks >= 200) { /* 10s WS keepalive ping while waiting for camera to connect */
+                    uint8_t ping[2] = { 0x89, 0x00 };
+                    if (conn_send_all(&conn, ping, 2) < 0) { srv = NULL; break; }
+                    wait_ticks = 0;
+                }
                 omni_sleep_ms(50);
             }
-            if (!srv) goto ws_done;
+            if (!srv || slen == 0 || plen == 0) goto ws_done;
             size_t init_len = 0;
             uint8_t *init_seg = is_hevc
                 ? fmp4_build_init_segment_hevc(1280, 720, vlen ? vps : NULL, vlen,
@@ -489,9 +495,9 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
 
     for (int ka_iter = 0; ka_iter < 64 && srv->running; ka_iter++) {
     if (ka_iter > 0) {
-        /* Wait at most 400ms for a follow-up Keep-Alive request so idle browsers never pin worker threads */
+        /* Keep socket alive 2.5s while advertising Keep-Alive: timeout=1 -> zero browser half-close races! */
         fd_set rfds; FD_ZERO(&rfds); FD_SET(s, &rfds);
-        struct timeval tv = { 0, 400000 };
+        struct timeval tv = { 2, 500000 };
         if (select((int)s + 1, &rfds, NULL, NULL, &tv) <= 0) break;
     }
     omni_socket_set_timeout(s, 5000, 8000);
