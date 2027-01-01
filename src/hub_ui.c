@@ -346,7 +346,7 @@ static const char *UI_PART4B =
 "const h={};if(sidToken)h['X-Session-Token']=sidToken;"
 "const o={method:m,headers:h,credentials:'same-origin'};"
 "if(b){h['Content-Type']='application/json';o.body=JSON.stringify(b);}"
-"const r=await fetch(u,o);"
+"let r;try{r=await fetch(u,o);}catch(err){await new Promise(k=>setTimeout(k,180));r=await fetch(u,o);}"
 "if(r.status===401){sidToken='';sessionStorage.removeItem('omni_sid');document.getElementById('app-shell').classList.add('hidden');document.getElementById('login-view').classList.remove('hidden');throw 'auth';}"
 "return r.json();}"
 "async function doLogin(){"

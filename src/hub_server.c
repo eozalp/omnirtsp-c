@@ -86,7 +86,7 @@ static void send_http_response(HubConn *c, int code, const char *status_text,
                                const void *body, size_t body_len) {
     char hdr[2048];
     int hlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n%sConnection: keep-alive\r\nKeep-Alive: timeout=1, max=64\r\n\r\n",
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n%sConnection: close\r\n\r\n",
         code, status_text, content_type, body_len, extra_hdrs ? extra_hdrs : "");
     /* Coalesce header + small JSON body into ONE single TCP packet! */
     if (body && body_len > 0 && (size_t)hlen + body_len <= sizeof(hdr)) {
@@ -493,14 +493,10 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
 
     if (!req) goto cleanup;
 
-    for (int ka_iter = 0; ka_iter < 64 && srv->running; ka_iter++) {
-    if (ka_iter > 0) {
-        /* Keep socket alive 2.5s while advertising Keep-Alive: timeout=1 -> zero browser half-close races! */
-        fd_set rfds; FD_ZERO(&rfds); FD_SET(s, &rfds);
-        struct timeval tv = { 2, 500000 };
-        if (select((int)s + 1, &rfds, NULL, NULL, &tv) <= 0) break;
-    }
-    omni_socket_set_timeout(s, 5000, 8000);
+    /* One clean HTTP request per worker slot (Connection: close):
+     * - Releases worker thread in <1ms (zero idle Keep-Alive pinning or worker starvation)
+     * - Eliminates Chromium/Edge stale-socket ERR_CONNECTION_RESET ("Failed to fetch") on POST */
+    omni_socket_set_timeout(s, 3000, 8000);
     size_t total = 0, hdr_end = 0;
     int content_len = 0;
     req[0] = '\0';
@@ -519,18 +515,14 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
                     if (content_len < 0) content_len = 0;
                     if (content_len > 32000) {
                         send_json(&conn, 413, "{\"error\":\"Payload too large\"}");
-                        goto ka_done;
+                        goto cleanup;
                     }
                 }
                 if (total >= hdr_end + (size_t)content_len) break;
             }
         } else if (total >= hdr_end + (size_t)content_len) break;
     }
-    if (total == 0) break;
-
-    char conn_hdr[64] = {0};
-    extract_header(req, "Connection", conn_hdr, sizeof(conn_hdr));
-    bool client_wants_close = omni_strcasestr(conn_hdr, "close") != NULL;
+    if (total == 0) goto cleanup;
 
     char method[16] = {0}, raw_path[512] = {0};
     sscanf(req, "%15s %511s", method, raw_path);
@@ -549,7 +541,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
     /* Public routes */
     if (strcmp(path, "/health") == 0) {
         send_json(&conn, 200, "{\"status\":\"ok\",\"engine\":\"omnirtsp-c\",\"version\":\"" OMNIRTSP_VERSION "\"}");
-        if (client_wants_close) break; continue;
+        goto cleanup;
     }
     if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
         static const char *UI_ETAG = "\"omniview-" OMNIRTSP_VERSION "\"";
@@ -565,12 +557,12 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
                                "ETag: \"omniview-" OMNIRTSP_VERSION "\"\r\nCache-Control: no-cache\r\n",
                                html, cached_html_len);
         }
-        if (client_wants_close) break; continue;
+        goto cleanup;
     }
     if (strcmp(path, "/api/login") == 0 && strcmp(method, "POST") == 0) {
         if (is_ip_rate_limited(srv, client_ip)) {
             send_json(&conn, 429, "{\"error\":\"Too many failed attempts. Try again in 60s.\"}");
-            break;
+            goto cleanup;
         }
         char user[128] = {0}, pass[128] = {0};
         json_get_string(body, "username", user, sizeof(user));
@@ -586,7 +578,7 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             record_auth_failure(srv, client_ip);
             send_json(&conn, 401, "{\"ok\":false,\"error\":\"Invalid credentials\"}");
         }
-        if (client_wants_close) break; continue;
+        goto cleanup;
     }
     if (strcmp(path, "/api/logout") == 0 && strcmp(method, "POST") == 0) {
         char cookie[2048];
@@ -601,12 +593,12 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         send_http_response(&conn, 200, "OK", "application/json",
                            "Set-Cookie: omniview_sid=; Path=/; Max-Age=0; HttpOnly\r\n",
                            "{\"ok\":true}", 11);
-        if (client_wants_close) break; continue;
+        goto cleanup;
     }
 
     if (!check_request_auth(srv, req, query)) {
         send_json(&conn, 401, "{\"error\":\"Authentication required\"}");
-        if (client_wants_close) break; continue;
+        goto cleanup;
     }
 
     /* WebSocket fMP4 Live Video: detach from worker REST pool immediately! */
@@ -614,13 +606,13 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         char ws_key[128] = {0};
         if (!extract_header(req, "Sec-WebSocket-Key", ws_key, sizeof(ws_key)) || !ws_key[0]) {
             send_json(&conn, 400, "{\"error\":\"Missing Sec-WebSocket-Key\"}");
-            goto ka_done;
+            goto cleanup;
         }
         if (spawn_detached_stream(srv, &conn, path + 12, ws_key, true)) {
             return; /* ownership of conn transferred; req belongs to pool worker */
         }
         send_json(&conn, 503, "{\"error\":\"Too many streams\"}");
-        goto ka_done;
+        goto cleanup;
     }
 
     /* GET /api/status (endpoints cached 30s to eliminate adapter enum overhead on 5s poll) */
@@ -906,7 +898,6 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
             char range[128] = {0}; extract_header(req, "Range", range, sizeof(range));
             bool dl = strstr(raw_path, "download=1") != NULL;
             stream_clip_file(&conn, clip.file_path, range, strcmp(method, "HEAD") == 0, dl, clip.id);
-            break; /* stream_clip_file sends Connection: close */
         } else if (slash && strcmp(slash, "/upload") == 0 && strcmp(method, "POST") == 0) {
             clip.cloud_sync_status = CLOUD_SYNC_PENDING_UPLOAD;
             db_upsert_clip(srv->db, &clip);
@@ -1317,13 +1308,14 @@ static void handle_client_connection(RemoteHubServer *srv, omni_socket_t s, cons
         send_json(&conn, 404, "{\"error\":\"Not found\"}");
     }
 
-    if (client_wants_close || srv->shutdown_requested) break;
-    } /* end HTTP/1.1 keep-alive loop */
-
-ka_done:
 cleanup:
 #ifdef OMNI_HAVE_OPENSSL
     if (conn.ssl) { SSL_shutdown(conn.ssl); SSL_free(conn.ssl); }
+#endif
+#ifdef _WIN32
+    shutdown(s, SD_SEND);
+#else
+    shutdown(s, SHUT_WR);
 #endif
     omni_socket_close(s);
     omni_mutex_lock(&srv->lock);

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define OMNIRTSP_VERSION "1.4.2"
+#define OMNIRTSP_VERSION "1.4.3"
 #define OMNI_MAX_CAMERAS 64
 #define OMNI_MAX_CLIPS 2048
 #define OMNI_MAX_ALERTS 512
